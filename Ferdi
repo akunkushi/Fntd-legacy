@@ -7,6 +7,10 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.7  - Config per akun: setting (Auto Speed/Play Again/Rejoin, makro terpilih, vote) disimpan di
+            _settings_<UserId>.json dan log di log_<UserId>.txt, jadi Delta ori & clone tidak saling menimpa.
+            Setting lama (_settings.json) dimigrasi sekali ke akun yang pertama menjalankan v1.7.
+            Opsional: CONFIG.Users untuk override CONFIG (CashGetter, AnchorName, dll) per akun.
     v1.6  - Fix place ditolak karena posisi map bergeser antar match/server: Record menyimpan anchor peta
             (Map/Waypoints/dll) di tiap step place; Play menggeser CFrame sesuai selisih posisi anchor.
             Log baru: [ANCHOR] (kandidat/offset) dan jarak karakter ke target saat place gagal.
@@ -29,7 +33,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.6"
+local VERSION = "1.7"
 
 
 ----------------------------------------------------------------
@@ -40,6 +44,7 @@ local CONFIG = {
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
     WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Values.Wave.Value end
     TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
+    Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
     AnchorName = nil,        -- contoh: "Map" (nama objek di workspace sebagai patokan posisi peta; nil = auto)
     SellSuccessByCash = true,  -- true = Sell juga dianggap sukses jika cash naik (refund). Matikan jika sering salah catat
     EndKeywords = { "play again", "victory", "defeat", "game over", "you win", "you lose", "mission complete", "mission failed" },
@@ -60,6 +65,10 @@ local RS = game:GetService("ReplicatedStorage")
 local UIS = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local LP = Players.LocalPlayer or Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+do -- override CONFIG khusus akun ini (by UserId atau Name)
+    local ov = CONFIG.Users and (CONFIG.Users[LP.UserId] or CONFIG.Users[LP.Name])
+    if type(ov) == "table" then for k, v in pairs(ov) do CONFIG[k] = v end end
+end
 
 local unpack = table.unpack or unpack
 local ALIVE = true
@@ -84,6 +93,9 @@ local cfg = {
 
 local ourGui, uiAddLog, uiRefresh, uiRefreshList
 local logLines = {}
+-- Config & log per akun (dipisah berdasarkan UserId)
+local function settingsPath() return CONFIG.Folder .. "/_settings_" .. tostring(LP.UserId) .. ".json" end
+local function logPath() return CONFIG.Folder .. "/log_" .. tostring(LP.UserId) .. ".txt" end
 
 ----------------------------------------------------------------
 -- UTIL & LOG
@@ -96,7 +108,7 @@ end
 
 local function Log(msg, fileOnly)
     local line = ("[%s] [W%d | $%s] %s"):format(os.date("%H:%M:%S"), state.wave, fmtNum(state.cash), tostring(msg))
-    if appendfile then pcall(appendfile, CONFIG.Folder .. "/log.txt", line .. "\n") end
+    if appendfile then pcall(appendfile, logPath(), line .. "\n") end
     if fileOnly then return end
     print("[FNTD Legacy] " .. line)
     logLines[#logLines + 1] = line
@@ -1062,7 +1074,7 @@ local function saveSettings()
     if not hasFS then return end
     pcall(function()
         ensureFolder()
-        writefile(CONFIG.Folder .. "/_settings.json", HttpService:JSONEncode(cfg))
+        writefile(settingsPath(), HttpService:JSONEncode(cfg))
     end)
 end
 
@@ -1073,7 +1085,11 @@ local function loadSettings()
     if not hasFS then return end
     pcall(function()
         ensureFolder()
-        local p = CONFIG.Folder .. "/_settings.json"
+        local p = settingsPath()
+        local legacy = CONFIG.Folder .. "/_settings.json"
+        if not isfile(p) and isfile(legacy) then
+            writefile(p, readfile(legacy)) -- migrasi sekali dari setting lama (bersama)
+        end
         if isfile(p) then
             local d = HttpService:JSONDecode(readfile(p))
             for k, v in pairs(d) do
@@ -1747,7 +1763,7 @@ end)
 -- rapikan log.txt kalau terlalu besar
 pcall(function()
     ensureFolder()
-    local p = CONFIG.Folder .. "/log.txt"
+    local p = logPath()
     if isfile(p) then
         local d = readfile(p)
         if #d > 200000 then writefile(p, d:sub(-100000)) end
@@ -1769,6 +1785,7 @@ end
 genv.FNTD_Version = VERSION
 Log("=== SESSION START (script dijalankan) v" .. VERSION .. " ===", true)
 Log("FNTD Legacy v" .. VERSION .. " siap. UI diminimize otomatis - tap ikon 'FN' untuk membuka.")
+Log(("Akun: %s (%d) | setting: %s"):format(LP.Name, LP.UserId, settingsPath()))
 if not hasFS then Log("[!] File system tidak tersedia: Save/Load tidak jalan") end
 
 task.spawn(function()
