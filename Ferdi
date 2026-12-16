@@ -7,6 +7,9 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.3  - Fix posisi place tidak sesuai record: semua argumen remote place kini direkam
+            (termasuk Vector3/Vector2/CFrame) dan dikirim ulang persis; log [REC] Place args
+            dan log [POS] menampilkan selisih posisi tower hasil place. (Makro lama perlu direkam ulang)
     v1.2  - Fix place gagal saat play: biaya terbaca utuh (cash beranimasi digabung jadi satu pengeluaran),
             argumen tambahan remote place ikut direkam & dikirim ulang, log diagnosa saat place gagal.
           - Fix sell tidak terbaca saat record: deteksi lewat keluar dari game / cash naik (refund),
@@ -16,7 +19,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.2"
+local VERSION = "1.3"
 
 
 ----------------------------------------------------------------
@@ -420,6 +423,26 @@ local function sellGone(inst, snap, id, cashBase, inWorld)
     return false
 end
 
+-- Encode/decode argumen remote supaya bisa disimpan ke JSON
+local function encodeArg(v)
+    local tv = typeof(v)
+    if tv == "string" or tv == "number" or tv == "boolean" then return v, true end
+    if tv == "Vector3" then return { _t = "V3", v = { v.X, v.Y, v.Z } }, true end
+    if tv == "Vector2" then return { _t = "V2", v = { v.X, v.Y } }, true end
+    if tv == "CFrame" then return { _t = "CF", v = { v:GetComponents() } }, true end
+    return { _t = "X", info = tv }, false -- tidak bisa disimpan (mis. Instance)
+end
+
+local function decodeArg(v)
+    if type(v) == "table" and v._t then
+        if v._t == "V3" then return Vector3.new(unpack(v.v)) end
+        if v._t == "V2" then return Vector2.new(unpack(v.v)) end
+        if v._t == "CF" then return CFrame.new(unpack(v.v)) end
+        return nil
+    end
+    return v
+end
+
 ----------------------------------------------------------------
 -- RECORD
 ----------------------------------------------------------------
@@ -454,11 +477,17 @@ local function processEvent(ev)
         rec.steps[#rec.steps + 1] = {
             t = "place", id = id, name = ev.name, cf = { ev.cf:GetComponents() },
             wave = ev.wave, cash = ev.cash, cost = cost,
-            ex = (ev.extra and #ev.extra > 0) and ev.extra or nil,
+            ex = (ev.extra and #ev.extra > 0) and ev.extra or nil, exn = ev.extra and #ev.extra or 0,
         }
         Log(("[REC] #%d Place %s (%.1f, %.1f, %.1f) cost $%s"):format(#rec.steps, ev.name, pos.X, pos.Y, pos.Z, fmtNum(cost)))
-        if (ev.extra and #ev.extra > 0) or (ev.skipped and ev.skipped > 0) then
-            Log(("[REC] Place punya argumen tambahan: %d disimpan, %d tipe tidak didukung"):format(ev.extra and #ev.extra or 0, ev.skipped or 0))
+        Log("[REC] Place args: " .. table.concat(ev.argInfo or {}, ", "))
+        if ev.skipped and ev.skipped > 0 then
+            Log(("[!] %d argumen place tidak bisa disimpan (mis. Instance), posisi bisa tidak sesuai"):format(ev.skipped))
+        end
+        local first = newI[1]
+        local pv0 = first and getPivot(first)
+        if pv0 then
+            Log(("[POS] Record: CFrame (%.1f, %.1f, %.1f) | tower muncul di (%.1f, %.1f, %.1f)"):format(pos.X, pos.Y, pos.Z, pv0.X, pv0.Y, pv0.Z))
         end
         return
     end
@@ -514,15 +543,13 @@ genv.FNTD_Handler = function(remote, args)
         if type(name) ~= "string" or typeof(cf) ~= "CFrame" then return end
         ev.name, ev.cf = name, cf
         -- FIX: simpan argumen tambahan remote place (selain nama & CFrame) agar playback sama persis
-        ev.extra, ev.skipped = {}, 0
-        for i = 3, #args do
-            local v = args[i]
-            local tv = type(v)
-            if tv == "string" or tv == "number" or tv == "boolean" then
-                ev.extra[#ev.extra + 1] = v
-            else
-                ev.skipped = ev.skipped + 1
-            end
+        ev.extra, ev.skipped, ev.argInfo = {}, 0, {}
+        local n = args.n or #args
+        for i = 1, n do ev.argInfo[i] = typeof(args[i]) end
+        for i = 3, n do
+            local enc, okEnc = encodeArg(args[i])
+            ev.extra[#ev.extra + 1] = enc
+            if not okEnc then ev.skipped = ev.skipped + 1 end
         end
         ev.baseline = collectSet(name)
     else
@@ -546,7 +573,7 @@ local function installHook()
         if m == "FireServer" then
             local h = genv.FNTD_Handler
             if h and not checkcaller() then
-                local args = { ... }
+                local args = table.pack(...)
                 task.defer(h, self, args)
             end
         end
@@ -617,7 +644,9 @@ local function execPlace(st, ctx)
     local ok = #late > 0
     local baseSpend = state.spend
     if not ok then
-        R.Summon:FireServer(st.name, cf, unpack(st.ex or {}))
+        local extra, n = {}, (st.exn or (st.ex and #st.ex) or 0)
+        for i = 1, n do extra[i] = decodeArg(st.ex and st.ex[i]) end
+        R.Summon:FireServer(st.name, cf, unpack(extra, 1, n))
         ok = pollUntil(2.5, function()
             local n = diffNew(st.name, ctx.baseline, pos)
             if #n > 0 then late = n return true end
@@ -634,8 +663,15 @@ local function execPlace(st, ctx)
     S.towers[st.id] = S.towers[st.id] or { name = st.name, pos = pos, insts = {} }
     for _, o in ipairs(late) do register(st.id, o) end
     task.wait(0.35)
-    for _, o in ipairs(diffNew(st.name, ctx.baseline, pos)) do register(st.id, o) end
+    local later = diffNew(st.name, ctx.baseline, pos)
+    for _, o in ipairs(later) do register(st.id, o) end
     claimSpend(baseSpend)
+    local first = late[1] or later[1]
+    local pv = first and getPivot(first)
+    if pv then
+        Log(("[POS] Play: target (%.1f, %.1f, %.1f) | tower muncul di (%.1f, %.1f, %.1f) | selisih %.1f stud"):format(
+            pos.X, pos.Y, pos.Z, pv.X, pv.Y, pv.Z, (pv - pos).Magnitude))
+    end
     return true
 end
 
