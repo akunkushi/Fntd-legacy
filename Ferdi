@@ -1,0 +1,1443 @@
+--[[
+    TD MACRO  (Record / Play)  - untuk Delta Mobile
+    - Hanya mencatat: Place, Upgrade, Sell, Target (yang BERHASIL saja)
+    - Playback berdasarkan CASH + WAVE (bukan waktu)
+    - Koordinat place memakai CFrame persis seperti saat record (tidak terpengaruh gerak karakter)
+    - Save / Load / Delete, Auto Play saat rejoin, Auto Speed, Auto Play Again
+]]
+
+----------------------------------------------------------------
+-- CONFIG (ubah kalau auto-detect salah)
+----------------------------------------------------------------
+local CONFIG = {
+    Folder = "TDMacro",
+    CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Cash.Value end
+    WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Wave.Value end
+    TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
+    SellSuccessByCash = false, -- true = Sell dianggap sukses jika cash naik (pakai kalau deteksi sell gagal terus)
+    EndKeywords = { "play again", "victory", "defeat", "game over", "you win", "you lose", "mission complete", "mission failed" },
+    VoteKeywords = { "choose game", "choose night" }, -- teks layar vote map
+    EndRemoteWords = { "gameend", "matchend", "gameover", "victory", "defeat" },
+}
+
+----------------------------------------------------------------
+-- INIT
+----------------------------------------------------------------
+local genv = (getgenv and getgenv()) or _G
+if genv.TDMacro_Cleanup then pcall(genv.TDMacro_Cleanup) end
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local LP = Players.LocalPlayer or Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+
+local unpack = table.unpack or unpack
+local ALIVE = true
+local conns = {}
+local checkcaller = checkcaller or function() return false end
+local hasFS = (writefile and readfile and isfile and isfolder and makefolder and listfiles and delfile) and true or false
+
+local state = {
+    cash = 0, wave = 0,
+    spend = 0, spendLog = {}, claimed = 0, ignoreSpendUntil = 0,
+    matchId = 1,
+    recording = false, playing = false, loopRunning = false,
+    speedVoted = false,
+    ended = false, endedAt = 0, remoteEnded = false, playAgainTries = 0, lastPlayAgain = 0,
+    loaded = nil, rec = nil, queue = {}, busy = false,
+    progress = "-",
+}
+local cfg = { autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
+    autoVote = false, voteMap = "1", voteNight = 1, voteDiff = 1 }
+
+local ourGui, uiAddLog, uiRefresh, uiRefreshList, uiUpdateToggles
+local logLines = {}
+
+----------------------------------------------------------------
+-- UTIL & LOG
+----------------------------------------------------------------
+local function fmtNum(n)
+    local s = tostring(math.floor(n or 0))
+    local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+    return out
+end
+
+local function Log(msg)
+    local line = ("[%s] [W%d | $%s] %s"):format(os.date("%H:%M:%S"), state.wave, fmtNum(state.cash), tostring(msg))
+    print("[TDMacro] " .. line)
+    logLines[#logLines + 1] = line
+    if #logLines > 300 then table.remove(logLines, 1) end
+    if uiAddLog then pcall(uiAddLog, line) end
+end
+
+local function parseNum(s)
+    if type(s) ~= "string" then return nil end
+    s = (s:gsub(",", ""))
+    local n, suf, rest = s:match("(%d+%.?%d*)%s*([KkMmBb]?)(%a?)")
+    n = tonumber(n)
+    if not n then return nil end
+    if rest and rest ~= "" then suf = "" end
+    local mul = ({ k = 1e3, m = 1e6, b = 1e9 })[(suf or ""):lower()] or 1
+    return n * mul
+end
+
+local function guiVisible(o)
+    local cur = o
+    while cur and cur ~= game do
+        if cur:IsA("GuiObject") then
+            if not cur.Visible then return false end
+        elseif cur:IsA("ScreenGui") then
+            if not cur.Enabled then return false end
+        end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local function isOurs(o)
+    return ourGui and o:IsDescendantOf(ourGui)
+end
+
+----------------------------------------------------------------
+-- DETEKSI CASH & WAVE
+----------------------------------------------------------------
+local CASH_NAMES = { "Cash", "Money", "Coins", "Gold" }
+local WAVE_NAMES = { "Wave", "CurrentWave", "Round" }
+
+local function detectCash()
+    local ls = LP:FindFirstChild("leaderstats")
+    for _, n in ipairs(CASH_NAMES) do
+        local v = ls and ls:FindFirstChild(n)
+        if v and v:IsA("ValueBase") then
+            return function() return tonumber(v.Value) end, "leaderstats." .. n
+        end
+    end
+    for _, n in ipairs(CASH_NAMES) do
+        if LP:GetAttribute(n) ~= nil then
+            return function() return tonumber(LP:GetAttribute(n)) end, "Player attribute " .. n
+        end
+        local v = LP:FindFirstChild(n)
+        if v and v:IsA("ValueBase") then
+            return function() return tonumber(v.Value) end, "Player." .. n
+        end
+    end
+    local pg = LP:FindFirstChild("PlayerGui")
+    if pg then
+        for _, o in ipairs(pg:GetDescendants()) do
+            if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isOurs(o) then
+                local ln = o.Name:lower()
+                if (ln:find("cash") or ln:find("money")) and parseNum(o.Text) then
+                    return function() return parseNum(o.Text) end, o:GetFullName()
+                end
+            end
+        end
+    end
+end
+
+local function detectWave()
+    for _, root in ipairs({ RS, workspace, LP }) do
+        for _, n in ipairs(WAVE_NAMES) do
+            if root:GetAttribute(n) ~= nil then
+                return function() return tonumber(root:GetAttribute(n)) end, root.Name .. " attribute " .. n
+            end
+            local v = root:FindFirstChild(n, true)
+            if v and v:IsA("ValueBase") then
+                return function() return tonumber(v.Value) end, v:GetFullName()
+            end
+        end
+    end
+    local pg = LP:FindFirstChild("PlayerGui")
+    if pg then
+        local function waveFromText(t)
+            return tonumber(t:match("[Ww][Aa][Vv][Ee]%D*(%d+)"))
+        end
+        for _, o in ipairs(pg:GetDescendants()) do
+            if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isOurs(o) then
+                if o.Name:lower():find("wave") and waveFromText(o.Text) then
+                    return function() return waveFromText(o.Text) end, o:GetFullName()
+                end
+            end
+        end
+        for _, o in ipairs(pg:GetDescendants()) do
+            if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isOurs(o) then
+                if o.Text:match("^%s*[Ww]ave%s*:?%s*%d+") then
+                    return function() return waveFromText(o.Text) end, o:GetFullName()
+                end
+            end
+        end
+    end
+end
+
+----------------------------------------------------------------
+-- MATCH / WAVE HANDLING
+----------------------------------------------------------------
+local function newMatch(reason)
+    state.matchId = state.matchId + 1
+    state.speedVoted = false
+    state.ended = false
+    state.remoteEnded = false
+    state.playAgainTries = 0
+    state.ignoreSpendUntil = os.clock() + 1.5
+    state.claimed = state.spend
+    Log("=== Match baru (" .. reason .. ") ===")
+end
+
+local function setWave(w)
+    if w == state.wave then return end
+    if w < state.wave and w <= 1 then
+        state.wave = w
+        newMatch("wave reset")
+    else
+        state.wave = w
+        Log("Wave " .. w)
+    end
+end
+
+local function claimSpend(base)
+    local s = math.max(base, state.claimed) + 1
+    if state.spend >= s then
+        state.claimed = s
+        return state.spendLog[s] or 1
+    end
+    return nil
+end
+
+----------------------------------------------------------------
+-- REMOTES
+----------------------------------------------------------------
+local R = {}
+local remoteKind = {}
+local hookOK = false
+
+local function getRemote(...)
+    local cur = RS
+    for _, n in ipairs({ ... }) do
+        if not cur then return nil end
+        cur = cur:WaitForChild(n, 8)
+    end
+    return cur
+end
+
+----------------------------------------------------------------
+-- TOWER HELPERS
+----------------------------------------------------------------
+local function getnil()
+    local ok, r = pcall(getnilinstances)
+    if ok and type(r) == "table" then return r end
+    return {}
+end
+
+local function towerRoot()
+    if CONFIG.TowerContainer then return CONFIG.TowerContainer end
+    for _, n in ipairs({ "Towers", "Tower", "Units" }) do
+        local f = workspace:FindFirstChild(n)
+        if f then return f end
+    end
+    return workspace
+end
+
+local function collect(name)
+    local out = {}
+    pcall(function()
+        for _, o in ipairs(getnil()) do
+            if o.Name == name and (o:IsA("Model") or o:IsA("BasePart")) then out[#out + 1] = o end
+        end
+    end)
+    pcall(function()
+        for _, o in ipairs(towerRoot():GetDescendants()) do
+            if o.Name == name and o:IsA("Model") then out[#out + 1] = o end
+        end
+    end)
+    return out
+end
+
+local function collectSet(name)
+    local set = {}
+    for _, o in ipairs(collect(name)) do set[o] = true end
+    return set
+end
+
+local function getPivot(o)
+    local ok, p = pcall(function()
+        if o:IsA("Model") then return o:GetPivot().Position end
+        return o.Position
+    end)
+    if ok and typeof(p) == "Vector3" then return p end
+    return nil
+end
+
+local function alive(o)
+    if typeof(o) ~= "Instance" then return false end
+    local ok, parent = pcall(function() return o.Parent end)
+    if not ok then return false end
+    if parent then return true end
+    -- Parent nil: kalau sudah di-Destroy, set Parent akan error (locked)
+    return (pcall(function() o.Parent = nil end))
+end
+
+local SIG_NAMES = { level = true, upgrade = true, upgradelevel = true, upgrades = true, lvl = true, tier = true }
+local function signature(inst)
+    local parts = {}
+    pcall(function()
+        for k, v in pairs(inst:GetAttributes()) do
+            if SIG_NAMES[k:lower()] then parts[#parts + 1] = k .. "=" .. tostring(v) end
+        end
+        for _, c in ipairs(inst:GetChildren()) do
+            if c:IsA("ValueBase") and SIG_NAMES[c.Name:lower()] then
+                parts[#parts + 1] = c.Name .. "=" .. tostring(c.Value)
+            end
+        end
+    end)
+    table.sort(parts)
+    return table.concat(parts, ";")
+end
+
+-- Session: pemetaan id tower makro <-> instance di game
+local S
+local function newSession() S = { towers = {}, instToId = {} } end
+newSession()
+
+local function register(id, inst)
+    local t = S.towers[id]
+    if not t then return end
+    t.insts[inst] = true
+    S.instToId[inst] = id
+end
+
+local function diffNew(name, baseline, pos)
+    local out = {}
+    for _, o in ipairs(collect(name)) do
+        if not baseline[o] and not S.instToId[o] then
+            local p = getPivot(o)
+            if (not p) or (not pos) or (p - pos).Magnitude <= 15 then out[#out + 1] = o end
+        end
+    end
+    return out
+end
+
+local function idOfInst(inst)
+    local id = S.instToId[inst]
+    if id then return id end
+    local p = getPivot(inst)
+    if p then
+        local best, bd
+        for i, t in ipairs(S.towers) do
+            if t.name == inst.Name and not t.sold then
+                local d = (t.pos - p).Magnitude
+                if d <= 6 and (not bd or d < bd) then best, bd = i, d end
+            end
+        end
+        if best then register(best, inst) return best end
+    end
+    return nil
+end
+
+local function snapAlive()
+    local snap = {}
+    for inst, id in pairs(S.instToId) do
+        if alive(inst) then snap[inst] = id end
+    end
+    return snap
+end
+
+local function anyDied(snap, id)
+    for inst, i in pairs(snap) do
+        if i == id and not alive(inst) then return true end
+    end
+    return false
+end
+
+local function pickInst(t, preferNil)
+    local nilPick, parPick
+    for inst in pairs(t.insts) do
+        if alive(inst) then
+            if inst.Parent == nil then nilPick = nilPick or inst else parPick = parPick or inst end
+        end
+    end
+    if preferNil == false then return parPick or nilPick end
+    return nilPick or parPick
+end
+
+local function resolveTower(id, preferNil)
+    local t = S.towers[id]
+    if not t then return nil end
+    for inst in pairs(t.insts) do
+        if not alive(inst) then t.insts[inst] = nil; S.instToId[inst] = nil end
+    end
+    local p = pickInst(t, preferNil)
+    if p then return p end
+    for _, o in ipairs(collect(t.name)) do
+        if not S.instToId[o] and alive(o) then
+            local pv = getPivot(o)
+            if pv and (pv - t.pos).Magnitude <= 6 then register(id, o) end
+        end
+    end
+    return pickInst(t, preferNil)
+end
+
+local function pollUntil(timeout, fn)
+    local t0 = os.clock()
+    while os.clock() - t0 < timeout do
+        local r = fn()
+        if r then return r end
+        task.wait(0.15)
+    end
+    return fn()
+end
+
+----------------------------------------------------------------
+-- RECORD
+----------------------------------------------------------------
+local function processEvent(ev)
+    local rec = state.rec
+    if not rec then return end
+
+    if ev.kind == "place" then
+        local pos = ev.cf.Position
+        local newI = {}
+        local ok = pollUntil(3, function()
+            newI = diffNew(ev.name, ev.baseline, pos)
+            return #newI > 0
+        end)
+        local cost
+        if ok then
+            cost = pollUntil(0.8, function() return claimSpend(ev.baseSpend) end)
+        else
+            cost = claimSpend(ev.baseSpend)
+            ok = cost ~= nil
+        end
+        if not ok then
+            Log("[X] Place " .. ev.name .. " GAGAL (tidak dicatat)")
+            return
+        end
+        task.wait(0.35)
+        local id = #S.towers + 1
+        S.towers[id] = { name = ev.name, pos = pos, insts = {} }
+        for _, o in ipairs(newI) do register(id, o) end
+        for _, o in ipairs(diffNew(ev.name, ev.baseline, pos)) do register(id, o) end
+        cost = (type(cost) == "number") and cost or 0
+        rec.steps[#rec.steps + 1] = {
+            t = "place", id = id, name = ev.name, cf = { ev.cf:GetComponents() },
+            wave = ev.wave, cash = ev.cash, cost = cost,
+        }
+        Log(("[REC] #%d Place %s (%.1f, %.1f, %.1f) cost $%s"):format(#rec.steps, ev.name, pos.X, pos.Y, pos.Z, fmtNum(cost)))
+        return
+    end
+
+    local id = idOfInst(ev.inst)
+    if not id then
+        Log("[X] " .. ev.kind .. ": tower tidak dikenal (bukan hasil place saat record) - tidak dicatat")
+        return
+    end
+    local tname = S.towers[id].name
+
+    if ev.kind == "upgrade" then
+        local cost
+        local ok = pollUntil(2.5, function()
+            local c = claimSpend(ev.baseSpend)
+            if c then cost = c return true end
+            local s = signature(ev.inst)
+            return ev.baseSig ~= "" and s ~= ev.baseSig
+        end)
+        if not ok then
+            Log(("[X] Upgrade %s #%d GAGAL (tidak dicatat)"):format(tname, id))
+            return
+        end
+        rec.steps[#rec.steps + 1] = { t = "upgrade", id = id, nilArg = ev.nilArg, wave = ev.wave, cash = ev.cash, cost = cost or 0 }
+        Log(("[REC] #%d Upgrade %s (tower #%d) cost $%s"):format(#rec.steps, tname, id, fmtNum(cost or 0)))
+
+    elseif ev.kind == "sell" then
+        local ok = pollUntil(2.5, function()
+            return anyDied(ev.snap, id) or (not alive(ev.inst))
+                or (CONFIG.SellSuccessByCash and state.cash > ev.cashBase + 0.5)
+        end)
+        if not ok then
+            Log(("[X] Sell %s #%d GAGAL (tidak dicatat)"):format(tname, id))
+            return
+        end
+        S.towers[id].sold = true
+        rec.steps[#rec.steps + 1] = { t = "sell", id = id, nilArg = ev.nilArg, wave = ev.wave, cash = ev.cash, cost = 0 }
+        Log(("[REC] #%d Sell %s (tower #%d)"):format(#rec.steps, tname, id))
+
+    elseif ev.kind == "target" then
+        rec.steps[#rec.steps + 1] = { t = "target", id = id, nilArg = ev.nilArg, wave = ev.wave, cash = ev.cash, cost = 0 }
+        Log(("[REC] #%d Target %s (tower #%d)"):format(#rec.steps, tname, id))
+    end
+end
+
+-- dipanggil dari hook (di-defer, jadi tidak mengganggu FireServer asli)
+genv.TDMacro_Handler = function(remote, args)
+    if not state.recording then return end
+    local kind = remoteKind[remote]
+    if not kind then return end
+    local ev = { kind = kind, wave = state.wave, cash = state.cash, cashBase = state.cash, baseSpend = state.spend }
+    if kind == "place" then
+        local name, cf = args[1], args[2]
+        if type(name) ~= "string" or typeof(cf) ~= "CFrame" then return end
+        ev.name, ev.cf = name, cf
+        ev.baseline = collectSet(name)
+    else
+        local inst = args[1]
+        if typeof(inst) ~= "Instance" then return end
+        ev.inst = inst
+        ev.nilArg = (inst.Parent == nil)
+        ev.baseSig = signature(inst)
+        ev.snap = snapAlive()
+    end
+    state.queue[#state.queue + 1] = ev
+end
+
+local function installHook()
+    if genv.TDMacro_HookInstalled then return true end
+    if not (hookmetamethod and getnamecallmethod) then return false end
+    local old
+    local fn = function(self, ...)
+        local m = getnamecallmethod()
+        if m == "FireServer" then
+            local h = genv.TDMacro_Handler
+            if h and not checkcaller() then
+                local args = { ... }
+                task.defer(h, self, args)
+            end
+        end
+        if setnamecallmethod then pcall(setnamecallmethod, m) end
+        return old(self, ...)
+    end
+    old = hookmetamethod(game, "__namecall", newcclosure and newcclosure(fn) or fn)
+    genv.TDMacro_HookInstalled = true
+    return true
+end
+
+local function startRecord()
+    if state.recording then return end
+    if not (R.Summon and R.Upgrade and R.Sell and R.Target) then
+        Log("[!] Remote tower belum ketemu, Record tidak bisa dimulai") return
+    end
+    if not hookOK then
+        Log("[!] Executor tidak mendukung hookmetamethod, Record tidak bisa") return
+    end
+    if state.playing then
+        state.playing = false
+        Log("[PLAY] dihentikan karena Record dimulai")
+    end
+    newSession()
+    state.queue = {}
+    state.rec = { steps = {} }
+    state.recording = true
+    Log("[REC] Record dimulai. Place/Upgrade/Sell/Target yang BERHASIL akan dicatat.")
+    if uiRefresh then uiRefresh() end
+end
+
+local function stopRecord()
+    if not state.recording then return end
+    state.recording = false
+    if uiRefresh then uiRefresh() end
+    task.spawn(function()
+        local t0 = os.clock()
+        while (#state.queue > 0 or state.busy) and os.clock() - t0 < 8 do task.wait(0.1) end
+        local rec = state.rec
+        state.loaded = { name = "(belum disimpan)", steps = rec.steps }
+        Log(("[REC] Record selesai: %d step. Simpan di tab Makro."):format(#rec.steps))
+        if uiRefresh then uiRefresh() end
+    end)
+end
+
+task.spawn(function()
+    while ALIVE do
+        local ev = table.remove(state.queue, 1)
+        if ev then
+            state.busy = true
+            local ok, err = pcall(processEvent, ev)
+            if not ok then Log("[!] Error record: " .. tostring(err)) end
+            state.busy = false
+        else
+            task.wait(0.05)
+        end
+    end
+end)
+
+----------------------------------------------------------------
+-- PLAY
+----------------------------------------------------------------
+local function execPlace(st, ctx)
+    local cf = CFrame.new(unpack(st.cf))
+    local pos = cf.Position
+    if not ctx.baseline then ctx.baseline = collectSet(st.name) end
+    local late = diffNew(st.name, ctx.baseline, pos)
+    local ok = #late > 0
+    local baseSpend = state.spend
+    if not ok then
+        R.Summon:FireServer(st.name, cf)
+        ok = pollUntil(2.5, function()
+            local n = diffNew(st.name, ctx.baseline, pos)
+            if #n > 0 then late = n return true end
+            return false
+        end)
+        if not ok and claimSpend(baseSpend) then ok = true end
+    else
+        claimSpend(baseSpend)
+    end
+    if not ok then return false end
+    S.towers[st.id] = S.towers[st.id] or { name = st.name, pos = pos, insts = {} }
+    for _, o in ipairs(late) do register(st.id, o) end
+    task.wait(0.35)
+    for _, o in ipairs(diffNew(st.name, ctx.baseline, pos)) do register(st.id, o) end
+    claimSpend(baseSpend)
+    return true
+end
+
+local function execUpgrade(st, ctx)
+    local inst = resolveTower(st.id, st.nilArg)
+    if not inst then Log("[!] Upgrade: tower #" .. st.id .. " belum ketemu, menunggu...") return false end
+    if ctx.baseSig == nil then ctx.baseSig = signature(inst) end
+    if ctx.baseSig ~= "" and signature(inst) ~= ctx.baseSig then return true end
+    local baseSpend = state.spend
+    R.Upgrade:FireServer(inst)
+    return pollUntil(2, function()
+        if claimSpend(baseSpend) then return true end
+        return ctx.baseSig ~= "" and signature(inst) ~= ctx.baseSig
+    end) and true or false
+end
+
+local function execSell(st, ctx)
+    local inst = resolveTower(st.id, st.nilArg)
+    if not inst then
+        if ctx.fired then return true end
+        Log("[!] Sell: tower #" .. st.id .. " tidak ketemu, menunggu...")
+        return false
+    end
+    local snap = snapAlive()
+    local cashBase = state.cash
+    R.Sell:FireServer(inst)
+    ctx.fired = true
+    local ok = pollUntil(2, function()
+        return anyDied(snap, st.id) or (not alive(inst))
+            or (CONFIG.SellSuccessByCash and state.cash > cashBase + 0.5)
+    end)
+    if ok then
+        S.towers[st.id].sold = true
+        return true
+    end
+    return false
+end
+
+local function execTarget(st, ctx)
+    local inst = resolveTower(st.id, st.nilArg)
+    if not inst then Log("[!] Target: tower #" .. st.id .. " belum ketemu, menunggu...") return false end
+    R.Target:FireServer(inst)
+    task.wait(0.2)
+    return true
+end
+
+local EXEC = { place = execPlace, upgrade = execUpgrade, sell = execSell, target = execTarget }
+
+local function runMacro(macro, myMatch)
+    newSession()
+    local total = #macro.steps
+    local function aborted()
+        return (not ALIVE) or (not state.playing) or state.matchId ~= myMatch
+    end
+    Log(("[PLAY] Mulai makro '%s' (%d step)"):format(tostring(macro.name), total))
+
+    for i, st in ipairs(macro.steps) do
+        if aborted() then return "abort" end
+        local label = ("%s%s"):format(st.t, st.name and (" " .. st.name) or (" #" .. tostring(st.id)))
+        state.progress = ("%d/%d  %s"):format(i, total, label)
+
+        -- tunggu wave & cash cukup
+        local lastLog = 0
+        while not aborted() do
+            if state.wave >= (st.wave or 0) and state.cash >= (st.cost or 0) then break end
+            if os.clock() - lastLog > 8 then
+                lastLog = os.clock()
+                Log(("[WAIT] Step %d/%d %s: butuh wave>=%d & cash>=$%s"):format(i, total, label, st.wave or 0, fmtNum(st.cost or 0)))
+            end
+            task.wait(0.1)
+        end
+        if aborted() then return "abort" end
+
+        local ctx, attempts = {}, 0
+        while not aborted() do
+            attempts = attempts + 1
+            local okRun, res = pcall(EXEC[st.t], st, ctx)
+            if okRun and res then
+                Log(("[OK] [%d/%d] %s%s"):format(i, total, label, (st.cost and st.cost > 0) and (" ($" .. fmtNum(st.cost) .. ")") or ""))
+                break
+            end
+            if not okRun then Log("[!] Error step: " .. tostring(res)) end
+            if attempts % 4 == 1 then
+                Log(("[RETRY] Step %d/%d %s belum berhasil, menunggu cash/ulang (percobaan %d)"):format(i, total, label, attempts))
+            end
+            task.wait(0.5)
+            while not aborted() and state.cash < (st.cost or 0) do task.wait(0.1) end
+        end
+    end
+    if aborted() then return "abort" end
+    state.progress = ("selesai (%d/%d)"):format(total, total)
+    Log("[PLAY] Makro selesai untuk match ini. Menunggu match berikutnya...")
+    return "done"
+end
+
+local function playLoop()
+    while ALIVE and state.playing do
+        local m = state.loaded
+        if not m or #m.steps == 0 then
+            Log("[!] Tidak ada makro. Record atau Muat dulu.")
+            state.playing = false
+            if uiRefresh then uiRefresh() end
+            break
+        end
+        -- tunggu match mulai (wave >= 1) kalau wave terdeteksi
+        while ALIVE and state.playing and genv.TDMacro_WaveKnown and state.wave < 1 do task.wait(0.25) end
+        if not (ALIVE and state.playing) then break end
+        local myMatch = state.matchId
+        local res = runMacro(m, myMatch)
+        if res == "done" then
+            while ALIVE and state.playing and state.matchId == myMatch do task.wait(0.25) end
+        end
+        task.wait(0.3)
+    end
+end
+
+local function stopPlay()
+    if not state.playing then return end
+    state.playing = false
+    Log("[PLAY] Dihentikan.")
+    if uiRefresh then uiRefresh() end
+end
+
+local function startPlay()
+    if state.playing then return end
+    if state.recording then Log("[!] Hentikan Record dulu") return end
+    if not state.loaded or #state.loaded.steps == 0 then
+        Log("[!] Belum ada makro. Record atau Muat dulu.") return
+    end
+    if not (R.Summon and R.Upgrade and R.Sell and R.Target) then
+        Log("[!] Remote tower belum ketemu") return
+    end
+    state.playing = true
+    Log("[PLAY] Aktif. Makro akan jalan di match ini / match berikutnya.")
+    if uiRefresh then uiRefresh() end
+    if not state.loopRunning then
+        state.loopRunning = true
+        task.spawn(function()
+            local ok, err = pcall(playLoop)
+            if not ok then Log("[!] Error playLoop: " .. tostring(err)) end
+            state.loopRunning = false
+        end)
+    end
+end
+
+----------------------------------------------------------------
+-- FILE: SAVE / LOAD / DELETE / SETTINGS
+----------------------------------------------------------------
+local function sanitize(n)
+    n = tostring(n or "")
+    n = n:gsub("[^%w_%- ]", "")
+    n = n:gsub("^%s+", "")
+    n = n:gsub("%s+$", "")
+    return n
+end
+
+local function ensureFolder()
+    if hasFS and not isfolder(CONFIG.Folder) then makefolder(CONFIG.Folder) end
+end
+
+local function pathOf(name) return CONFIG.Folder .. "/" .. name .. ".json" end
+
+local function saveSettings()
+    if not hasFS then return end
+    pcall(function()
+        ensureFolder()
+        writefile(CONFIG.Folder .. "/_settings.json", HttpService:JSONEncode(cfg))
+    end)
+end
+
+local function loadSettings()
+    if not hasFS then return end
+    pcall(function()
+        ensureFolder()
+        local p = CONFIG.Folder .. "/_settings.json"
+        if isfile(p) then
+            local d = HttpService:JSONDecode(readfile(p))
+            for k in pairs(cfg) do if d[k] ~= nil then cfg[k] = d[k] end end
+        end
+    end)
+end
+
+local function listMacros()
+    local out = {}
+    if not hasFS then return out end
+    pcall(function()
+        ensureFolder()
+        for _, f in ipairs(listfiles(CONFIG.Folder)) do
+            local n = f:match("([^/\\]+)%.json$")
+            if n and n:sub(1, 1) ~= "_" then out[#out + 1] = n end
+        end
+    end)
+    table.sort(out)
+    return out
+end
+
+local function saveMacro(name)
+    name = sanitize(name)
+    if not hasFS then Log("[!] Executor tidak punya file system, tidak bisa Save") return end
+    if name == "" then Log("[!] Isi nama makro dulu") return end
+    local m = state.loaded
+    if not m or #m.steps == 0 then Log("[!] Tidak ada makro untuk disimpan") return end
+    local ok, err = pcall(function()
+        ensureFolder()
+        writefile(pathOf(name), HttpService:JSONEncode({ version = 1, name = name, steps = m.steps }))
+    end)
+    if not ok then Log("[!] Gagal simpan: " .. tostring(err)) return end
+    m.name = name
+    cfg.selected = name
+    saveSettings()
+    Log(("[SAVE] Makro '%s' disimpan (%d step)"):format(name, #m.steps))
+    if uiRefreshList then uiRefreshList() end
+    if uiRefresh then uiRefresh() end
+end
+
+local function loadMacro(name)
+    name = sanitize(name)
+    if not hasFS then Log("[!] Executor tidak punya file system") return false end
+    if name == "" or not isfile(pathOf(name)) then Log("[!] Makro tidak ditemukan: " .. name) return false end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(pathOf(name))) end)
+    if not ok or type(data) ~= "table" or type(data.steps) ~= "table" then
+        Log("[!] File makro rusak: " .. name) return false
+    end
+    state.loaded = { name = name, steps = data.steps }
+    cfg.selected = name
+    saveSettings()
+    Log(("[LOAD] Makro '%s' dimuat (%d step)"):format(name, #data.steps))
+    if uiRefresh then uiRefresh() end
+    return true
+end
+
+local function deleteMacro(name)
+    name = sanitize(name)
+    if not hasFS or name == "" or not isfile(pathOf(name)) then Log("[!] Makro tidak ditemukan: " .. name) return end
+    pcall(delfile, pathOf(name))
+    if cfg.selected == name then cfg.selected = nil; saveSettings() end
+    Log("[DEL] Makro dihapus: " .. name)
+    if uiRefreshList then uiRefreshList() end
+end
+
+----------------------------------------------------------------
+-- UI
+----------------------------------------------------------------
+local DIFF_NAMES = { "Easy", "Medium", "Hard", "Impossible", "Nightmare" }
+
+local function sendVote()
+    local r = getRemote("Remotes", "Main", "Vote")
+    if not r then Log("[!] Remote Vote tidak ditemukan") return end
+    local night = math.clamp(math.floor(tonumber(cfg.voteNight) or 1), 1, 6)
+    local diff = math.clamp(math.floor(tonumber(cfg.voteDiff) or 1), 1, 5)
+    r:FireServer(tostring(cfg.voteMap or "1"), night, diff)
+    Log(("[VOTE] Map %s | Night %d | %s"):format(tostring(cfg.voteMap), night, DIFF_NAMES[diff]))
+end
+
+local function votePresent()
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    for _, o in ipairs(pg:GetDescendants()) do
+        if (o:IsA("TextLabel") or o:IsA("TextButton")) and o.Text ~= "" and #o.Text <= 40 and not isOurs(o) then
+            local t = o.Text:lower()
+            for _, k in ipairs(CONFIG.VoteKeywords) do
+                if t:find(k, 1, true) and guiVisible(o) then return true end
+            end
+        end
+    end
+    return false
+end
+
+local C = {
+    bg = Color3.fromRGB(22, 22, 28), panel = Color3.fromRGB(40, 40, 52), acc = Color3.fromRGB(88, 101, 242),
+    red = Color3.fromRGB(200, 60, 60), green = Color3.fromRGB(46, 160, 90),
+    txt = Color3.fromRGB(235, 235, 240), dim = Color3.fromRGB(150, 150, 165),
+}
+
+local function mk(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+local function corner(o, r) mk("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o) end
+local function btn(parent, text, pos, size, color)
+    local b = mk("TextButton", {
+        Text = text, Position = pos, Size = size, BackgroundColor3 = color or C.acc,
+        TextColor3 = C.txt, Font = Enum.Font.GothamBold, TextSize = 13, BorderSizePixel = 0,
+    }, parent)
+    corner(b, 8)
+    return b
+end
+local function label(parent, text, pos, size, ts)
+    return mk("TextLabel", {
+        Text = text, Position = pos, Size = size, BackgroundTransparency = 1, TextColor3 = C.txt,
+        Font = Enum.Font.GothamMedium, TextSize = ts or 12, TextXAlignment = Enum.TextXAlignment.Left,
+        TextWrapped = true,
+    }, parent)
+end
+
+local function makeDraggable(handle, target, onTap)
+    local dragging, moved, startIn, startPos = false, false, nil, nil
+    conns[#conns + 1] = handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging, moved = true, false
+            startIn, startPos = input.Position, target.Position
+            local c
+            c = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    if c then c:Disconnect() end
+                    if not moved and onTap then onTap() end
+                end
+            end)
+        end
+    end)
+    conns[#conns + 1] = UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+            local d = input.Position - startIn
+            if d.Magnitude > 6 then moved = true end
+            if moved then
+                target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end
+    end)
+end
+
+local gui, main, mini, statusLbl, infoLbl, recBtn, playBtn, logScroll, listFrame, nameBox
+local uiSelected = cfg.selected
+local toggleUpdaters = {}
+local logLabels, logOrder = {}, 0
+
+local function buildUI(keepOpen)
+    if gui then pcall(function() gui:Destroy() end) end
+    logLabels, logOrder, toggleUpdaters = {}, 0, {}
+    gui = mk("ScreenGui", {
+        Name = "TDM_" .. tostring(math.random(1000, 9999)), ResetOnSpawn = false,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 9999, IgnoreGuiInset = true,
+    })
+    pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui) end end)
+    local ok = pcall(function() gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+    if not ok or not gui.Parent then gui.Parent = LP:WaitForChild("PlayerGui") end
+    ourGui = gui
+
+    -- Main window
+    main = mk("Frame", {
+        Size = UDim2.fromOffset(310, 330), Position = UDim2.fromOffset(16, 70),
+        BackgroundColor3 = C.bg, BorderSizePixel = 0, Active = true, Visible = false,
+    }, gui)
+    corner(main, 12)
+    mk("UIStroke", { Color = C.acc, Thickness = 1.5 }, main)
+
+    local header = mk("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1 }, main)
+    label(header, "TD Macro", UDim2.fromOffset(10, 0), UDim2.fromOffset(80, 32), 14).Font = Enum.Font.GothamBold
+    statusLbl = label(header, "W0 | $0", UDim2.fromOffset(92, 0), UDim2.fromOffset(170, 32), 12)
+    statusLbl.TextColor3 = C.dim
+    local minBtn = btn(header, "-", UDim2.fromOffset(272, 4), UDim2.fromOffset(32, 24), C.panel)
+
+    -- Mini icon
+    mini = mk("TextButton", {
+        Text = "TD", Size = UDim2.fromOffset(46, 46), Position = UDim2.fromOffset(10, 140),
+        BackgroundColor3 = C.acc, TextColor3 = C.txt, Font = Enum.Font.GothamBold, TextSize = 16,
+        BorderSizePixel = 0, AutoButtonColor = false,
+    }, gui)
+    corner(mini, 23)
+
+    local function showMain()
+        main.Position = UDim2.fromOffset(math.clamp(mini.AbsolutePosition.X, 4, 200), math.clamp(mini.AbsolutePosition.Y, 4, 200))
+        main.Visible, mini.Visible = true, false
+    end
+    local function showMini()
+        mini.Position = UDim2.fromOffset(main.AbsolutePosition.X, main.AbsolutePosition.Y)
+        main.Visible, mini.Visible = false, true
+    end
+    conns[#conns + 1] = minBtn.Activated:Connect(showMini)
+    makeDraggable(mini, mini, showMain)
+    makeDraggable(header, main, nil)
+
+    -- Tabs
+    local pages = {}
+    local tabBtns = {}
+    local function showPage(n)
+        for k, p in pairs(pages) do p.Visible = (k == n) end
+        for k, b in pairs(tabBtns) do b.BackgroundColor3 = (k == n) and C.acc or C.panel end
+    end
+    for i, n in ipairs({ "Kontrol", "Makro", "Vote", "Log" }) do
+        local b = btn(main, n, UDim2.fromOffset(8 + (i - 1) * 75, 36), UDim2.fromOffset(71, 26), C.panel)
+        tabBtns[n] = b
+        local f = mk("Frame", {
+            Size = UDim2.fromOffset(294, 258), Position = UDim2.fromOffset(8, 68),
+            BackgroundTransparency = 1, Visible = false,
+        }, main)
+        pages[n] = f
+        conns[#conns + 1] = b.Activated:Connect(function() showPage(n) end)
+    end
+
+    -- Page: Kontrol
+    local pk = pages["Kontrol"]
+    recBtn = btn(pk, "REC", UDim2.fromOffset(0, 0), UDim2.fromOffset(143, 42), C.red)
+    playBtn = btn(pk, "PLAY", UDim2.fromOffset(151, 0), UDim2.fromOffset(143, 42), C.green)
+    infoLbl = label(pk, "", UDim2.fromOffset(2, 48), UDim2.fromOffset(290, 40), 12)
+    infoLbl.TextColor3 = C.dim
+
+    local function toggle(y, text, key)
+        local b = btn(pk, "", UDim2.fromOffset(0, y), UDim2.fromOffset(294, 32), C.panel)
+        local function upd()
+            b.Text = text .. ": " .. (cfg[key] and "ON" or "OFF")
+            b.BackgroundColor3 = cfg[key] and C.green or C.panel
+        end
+        conns[#conns + 1] = b.Activated:Connect(function()
+            cfg[key] = not cfg[key]
+            saveSettings()
+            upd()
+            Log(text .. " = " .. (cfg[key] and "ON" or "OFF"))
+        end)
+        toggleUpdaters[#toggleUpdaters + 1] = upd
+        upd()
+    end
+    toggle(94, "Auto Vote Speed (wave 1)", "autoSpeed")
+    toggle(130, "Auto Play Again", "autoPlayAgain")
+    toggle(166, "Auto Play saat Rejoin", "autoRejoin")
+    local hint = label(pk, "Tombol '-' di kanan atas = minimize. Tap ikon TD untuk membuka lagi.", UDim2.fromOffset(2, 206), UDim2.fromOffset(290, 40), 11)
+    hint.TextColor3 = C.dim
+
+    conns[#conns + 1] = recBtn.Activated:Connect(function()
+        if state.recording then stopRecord() else startRecord() end
+    end)
+    conns[#conns + 1] = playBtn.Activated:Connect(function()
+        if state.playing then stopPlay() else startPlay() end
+    end)
+
+    -- Page: Makro
+    local pm = pages["Makro"]
+    nameBox = mk("TextBox", {
+        Size = UDim2.fromOffset(294, 32), Position = UDim2.fromOffset(0, 0), BackgroundColor3 = C.panel,
+        TextColor3 = C.txt, PlaceholderText = "Nama makro", PlaceholderColor3 = C.dim, Text = cfg.selected or "",
+        Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false, BorderSizePixel = 0,
+    }, pm)
+    corner(nameBox, 8)
+    local bSave = btn(pm, "Simpan", UDim2.fromOffset(0, 38), UDim2.fromOffset(94, 32), C.green)
+    local bLoad = btn(pm, "Muat", UDim2.fromOffset(100, 38), UDim2.fromOffset(94, 32), C.acc)
+    local bDel = btn(pm, "Hapus", UDim2.fromOffset(200, 38), UDim2.fromOffset(94, 32), C.red)
+    listFrame = mk("ScrollingFrame", {
+        Size = UDim2.fromOffset(294, 172), Position = UDim2.fromOffset(0, 80), BackgroundColor3 = C.panel,
+        BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    }, pm)
+    corner(listFrame, 8)
+    mk("UIListLayout", { Padding = UDim.new(0, 4) }, listFrame)
+    mk("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4) }, listFrame)
+
+    local function pickName()
+        local n = sanitize(nameBox.Text)
+        if n == "" then n = uiSelected or "" end
+        return n
+    end
+    conns[#conns + 1] = bSave.Activated:Connect(function() saveMacro(pickName()) end)
+    conns[#conns + 1] = bLoad.Activated:Connect(function() loadMacro(uiSelected or pickName()) end)
+    conns[#conns + 1] = bDel.Activated:Connect(function() deleteMacro(uiSelected or pickName()) end)
+
+    uiRefreshList = function()
+        for _, c in ipairs(listFrame:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+        for i, n in ipairs(listMacros()) do
+            local b = btn(listFrame, n, UDim2.new(), UDim2.new(1, -10, 0, 28), (n == uiSelected) and C.acc or C.bg)
+            b.LayoutOrder = i
+            b.Activated:Connect(function()
+                uiSelected = n
+                nameBox.Text = n
+                uiRefreshList()
+            end)
+        end
+    end
+
+    -- Page: Vote
+    local pv = pages["Vote"]
+    local voteInfo
+    local function updInfo()
+        if voteInfo then
+            voteInfo.Text = ("Dikirim: Map %s | Night %d | %s"):format(tostring(cfg.voteMap), cfg.voteNight, DIFF_NAMES[cfg.voteDiff])
+        end
+    end
+    local vt = btn(pv, "", UDim2.fromOffset(0, 0), UDim2.fromOffset(294, 32), C.panel)
+    local function updVT()
+        vt.Text = "Auto Vote Map: " .. (cfg.autoVote and "ON" or "OFF")
+        vt.BackgroundColor3 = cfg.autoVote and C.green or C.panel
+    end
+    conns[#conns + 1] = vt.Activated:Connect(function()
+        cfg.autoVote = not cfg.autoVote
+        saveSettings(); updVT()
+        Log("Auto Vote Map = " .. (cfg.autoVote and "ON" or "OFF"))
+    end)
+    toggleUpdaters[#toggleUpdaters + 1] = updVT
+    updVT()
+
+    label(pv, "Map", UDim2.fromOffset(2, 42), UDim2.fromOffset(90, 32), 13)
+    local mapBox = mk("TextBox", {
+        Size = UDim2.fromOffset(194, 32), Position = UDim2.fromOffset(100, 42), BackgroundColor3 = C.panel,
+        TextColor3 = C.txt, Text = tostring(cfg.voteMap), Font = Enum.Font.GothamBold, TextSize = 14,
+        ClearTextOnFocus = false, BorderSizePixel = 0,
+    }, pv)
+    corner(mapBox, 8)
+    conns[#conns + 1] = mapBox.FocusLost:Connect(function()
+        local v = (mapBox.Text:gsub("%s", ""))
+        if v == "" then v = "1" end
+        cfg.voteMap = v; mapBox.Text = v
+        saveSettings(); updInfo()
+    end)
+
+    local function stepper(y, title, getText, onMinus, onPlus)
+        label(pv, title, UDim2.fromOffset(2, y), UDim2.fromOffset(90, 32), 13)
+        local bm = btn(pv, "-", UDim2.fromOffset(100, y), UDim2.fromOffset(44, 32), C.panel)
+        local val = label(pv, "", UDim2.fromOffset(148, y), UDim2.fromOffset(98, 32), 13)
+        val.TextXAlignment = Enum.TextXAlignment.Center
+        val.Font = Enum.Font.GothamBold
+        local bp = btn(pv, "+", UDim2.fromOffset(250, y), UDim2.fromOffset(44, 32), C.panel)
+        local function upd() val.Text = getText() end
+        conns[#conns + 1] = bm.Activated:Connect(function() onMinus(); upd(); saveSettings(); updInfo() end)
+        conns[#conns + 1] = bp.Activated:Connect(function() onPlus(); upd(); saveSettings(); updInfo() end)
+        upd()
+    end
+    stepper(82, "Night", function() return "Night " .. cfg.voteNight end,
+        function() cfg.voteNight = math.max(1, cfg.voteNight - 1) end,
+        function() cfg.voteNight = math.min(6, cfg.voteNight + 1) end)
+    stepper(122, "Difficulty", function() return DIFF_NAMES[cfg.voteDiff] end,
+        function() cfg.voteDiff = math.max(1, cfg.voteDiff - 1) end,
+        function() cfg.voteDiff = math.min(5, cfg.voteDiff + 1) end)
+
+    local bNow = btn(pv, "Vote Sekarang", UDim2.fromOffset(0, 166), UDim2.fromOffset(294, 34), C.acc)
+    conns[#conns + 1] = bNow.Activated:Connect(function() task.spawn(sendVote) end)
+    voteInfo = label(pv, "", UDim2.fromOffset(2, 208), UDim2.fromOffset(290, 40), 12)
+    voteInfo.TextColor3 = C.dim
+    updInfo()
+
+    -- Page: Log
+    local pl = pages["Log"]
+    logScroll = mk("ScrollingFrame", {
+        Size = UDim2.fromOffset(294, 218), Position = UDim2.fromOffset(0, 0), BackgroundColor3 = Color3.fromRGB(14, 14, 18),
+        BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    }, pl)
+    corner(logScroll, 8)
+    mk("UIListLayout", { Padding = UDim.new(0, 2) }, logScroll)
+    mk("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4) }, logScroll)
+    local bClear = btn(pl, "Bersihkan", UDim2.fromOffset(0, 224), UDim2.fromOffset(143, 30), C.panel)
+    local bCopy = btn(pl, "Salin Log", UDim2.fromOffset(151, 224), UDim2.fromOffset(143, 30), C.panel)
+    conns[#conns + 1] = bClear.Activated:Connect(function()
+        for _, l in ipairs(logLabels) do pcall(function() l:Destroy() end) end
+        logLabels, logLines = {}, {}
+    end)
+    conns[#conns + 1] = bCopy.Activated:Connect(function()
+        if setclipboard then
+            setclipboard(table.concat(logLines, "\n"))
+            Log("[LOG] Log disalin ke clipboard")
+        else
+            Log("[!] setclipboard tidak tersedia")
+        end
+    end)
+
+    uiAddLog = function(line)
+        if not logScroll then return end
+        logOrder = logOrder + 1
+        local col = C.txt
+        if line:find("%[X%]") or line:find("%[!%]") then col = Color3.fromRGB(255, 120, 110)
+        elseif line:find("%[OK%]") or line:find("%[REC%]") then col = Color3.fromRGB(120, 230, 150)
+        elseif line:find("%[WAIT%]") or line:find("%[RETRY%]") then col = Color3.fromRGB(255, 210, 110) end
+        local l = mk("TextLabel", {
+            Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+            TextColor3 = col, Font = Enum.Font.SourceSans, TextSize = 14, TextWrapped = true,
+            TextXAlignment = Enum.TextXAlignment.Left, Text = line, LayoutOrder = logOrder,
+        }, logScroll)
+        logLabels[#logLabels + 1] = l
+        if #logLabels > 120 then
+            local old = table.remove(logLabels, 1)
+            pcall(function() old:Destroy() end)
+        end
+        task.defer(function()
+            if logScroll then logScroll.CanvasPosition = Vector2.new(0, 1e6) end
+        end)
+    end
+    for _, line in ipairs(logLines) do uiAddLog(line) end
+
+    uiRefresh = function()
+        if not gui then return end
+        recBtn.Text = state.recording and "STOP REC" or "REC"
+        recBtn.BackgroundColor3 = state.recording and Color3.fromRGB(255, 70, 70) or Color3.fromRGB(150, 50, 50)
+        playBtn.Text = state.playing and "STOP" or "PLAY"
+        playBtn.BackgroundColor3 = state.playing and Color3.fromRGB(70, 200, 110) or C.green
+        mini.BackgroundColor3 = state.recording and C.red or (state.playing and C.green or C.acc)
+        local m = state.loaded
+        infoLbl.Text = ("Makro: %s (%d step)\nProgres: %s"):format(m and tostring(m.name) or "-", m and #m.steps or 0, state.progress)
+        for _, u in ipairs(toggleUpdaters) do u() end
+    end
+
+    showPage("Kontrol")
+    uiRefreshList()
+    uiRefresh()
+    -- auto minimize saat pertama execute (kalau dibuat ulang, pertahankan state)
+    main.Visible = keepOpen and true or false
+    mini.Visible = not main.Visible
+end
+
+----------------------------------------------------------------
+-- LOOP UTAMA: polling cash/wave, auto speed
+----------------------------------------------------------------
+local getCash, getWave
+task.spawn(function()
+    local lastCashDet, lastWaveDet, lastCashWarn, lastWaveWarn, lastUI = 0, 0, 0, 0, 0
+    local badCash, badWave = 0, 0
+    while ALIVE do
+        local now = os.clock()
+        pcall(function()
+            if not getCash and now - lastCashDet > 3 then
+                lastCashDet = now
+                if CONFIG.CashGetter then
+                    getCash = CONFIG.CashGetter
+                else
+                    local g, src = detectCash()
+                    if g then getCash = g; Log("Cash terdeteksi dari: " .. src)
+                    elseif now - lastCashWarn > 20 then lastCashWarn = now; Log("[!] Cash belum ketemu (isi CONFIG.CashGetter jika perlu)") end
+                end
+            end
+            if not getWave and now - lastWaveDet > 3 then
+                lastWaveDet = now
+                if CONFIG.WaveGetter then
+                    getWave = CONFIG.WaveGetter
+                    genv.TDMacro_WaveKnown = true
+                else
+                    local g, src = detectWave()
+                    if g then getWave = g; genv.TDMacro_WaveKnown = true; Log("Wave terdeteksi dari: " .. src)
+                    elseif now - lastWaveWarn > 20 then lastWaveWarn = now; Log("[!] Wave belum ketemu (isi CONFIG.WaveGetter jika perlu)") end
+                end
+            end
+
+            if getCash then
+                local ok, c = pcall(getCash)
+                if ok and type(c) == "number" then
+                    if c < state.cash and now > state.ignoreSpendUntil then
+                        state.spend = state.spend + 1
+                        state.spendLog[state.spend] = state.cash - c
+                        state.spendLog[state.spend - 200] = nil
+                    end
+                    state.cash = c
+                    badCash = 0
+                else
+                    badCash = badCash + 1
+                    if badCash > 200 then getCash = nil; badCash = 0 end
+                end
+            end
+
+            if getWave then
+                local ok, w = pcall(getWave)
+                if ok and type(w) == "number" then
+                    setWave(math.floor(w))
+                    badWave = 0
+                else
+                    badWave = badWave + 1
+                    if badWave > 200 then getWave = nil; genv.TDMacro_WaveKnown = false; badWave = 0 end
+                end
+            end
+
+            -- Auto vote speed: 1x klik saat wave 1 terdeteksi.
+            -- Makro berbasis cash+wave (bukan waktu), jadi otomatis menyesuaikan speed game apa pun.
+            if cfg.autoSpeed and state.wave == 1 and not state.speedVoted then
+                state.speedVoted = true
+                task.spawn(function()
+                    local r = getRemote("Remotes", "Main", "Speed")
+                    if r then
+                        r:FireServer("Toggle")
+                        Log("Auto Speed: vote 1x klik (Toggle)")
+                    else
+                        Log("[!] Remote Speed tidak ditemukan")
+                    end
+                end)
+            end
+
+            if statusLbl and now - lastUI > 0.25 then
+                lastUI = now
+                statusLbl.Text = ("W%d | $%s%s"):format(state.wave, fmtNum(state.cash),
+                    state.recording and " | REC" or (state.playing and " | PLAY" or ""))
+                if infoLbl and uiRefresh then uiRefresh() end
+            end
+        end)
+        task.wait(0.05)
+    end
+end)
+
+----------------------------------------------------------------
+-- DETEKSI AKHIR MATCH + AUTO PLAY AGAIN
+----------------------------------------------------------------
+local function endPresentText()
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    for _, o in ipairs(pg:GetDescendants()) do
+        if (o:IsA("TextLabel") or o:IsA("TextButton")) and o.Text ~= "" and #o.Text <= 40 and not isOurs(o) then
+            local t = o.Text:lower()
+            for _, k in ipairs(CONFIG.EndKeywords) do
+                if t:find(k, 1, true) and guiVisible(o) then return o.Text end
+            end
+        end
+    end
+    return nil
+end
+
+task.spawn(function()
+    while ALIVE do
+        task.wait(1.5)
+        pcall(function()
+            if not (cfg.autoPlayAgain or state.playing) then return end
+            local present = endPresentText()
+            if (present or state.remoteEnded) and not state.ended then
+                state.ended = true
+                state.endedAt = os.clock()
+                Log("Match selesai terdeteksi" .. (present and (": '" .. present .. "'") or " (remote)"))
+            end
+            if state.ended then
+                local now = os.clock()
+                if cfg.autoPlayAgain and state.playAgainTries < 5 and now - state.lastPlayAgain > 6 and now - state.endedAt >= 2 then
+                    state.playAgainTries = state.playAgainTries + 1
+                    state.lastPlayAgain = now
+                    local r = getRemote("Remotes", "Main", "PlayAgain", "Event")
+                    if r then
+                        r:FireServer(true)
+                        Log(("Auto Play Again terkirim (%d)"):format(state.playAgainTries))
+                    else
+                        Log("[!] Remote PlayAgain.Event tidak ditemukan")
+                    end
+                end
+                if not present and not state.remoteEnded and now - state.endedAt > 3 then
+                    newMatch("layar akhir hilang")
+                end
+            end
+        end)
+    end
+end)
+
+local function watchEndRemotes()
+    local rem = RS:FindFirstChild("Remotes")
+    if not rem then return end
+    local names = {}
+    for _, d in ipairs(rem:GetDescendants()) do
+        if d:IsA("RemoteEvent") then
+            local ln = d.Name:lower()
+            for _, w in ipairs(CONFIG.EndRemoteWords) do
+                if ln:find(w, 1, true) then
+                    names[#names + 1] = d.Name
+                    conns[#conns + 1] = d.OnClientEvent:Connect(function()
+                        state.remoteEnded = true
+                    end)
+                    break
+                end
+            end
+        end
+    end
+    if #names > 0 then Log("Memantau remote akhir match: " .. table.concat(names, ", ")) end
+end
+
+----------------------------------------------------------------
+-- START
+----------------------------------------------------------------
+loadSettings()
+uiSelected = cfg.selected
+buildUI()
+
+genv.TDMacro_Cleanup = function()
+    ALIVE = false
+    state.recording, state.playing = false, false
+    genv.TDMacro_Handler = nil
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    if gui then pcall(function() gui:Destroy() end) end
+end
+
+Log("TD Macro siap. UI diminimize otomatis - tap ikon 'TD' untuk membuka.")
+if not hasFS then Log("[!] File system tidak tersedia: Save/Load tidak jalan") end
+
+task.spawn(function()
+    R.Summon = getRemote("Remotes", "Towers", "SummonTower")
+    R.Upgrade = getRemote("Remotes", "Towers", "Upgrade")
+    R.Sell = getRemote("Remotes", "Towers", "Sell")
+    R.Target = getRemote("Remotes", "Towers", "Target")
+    local missing = {}
+    for _, n in ipairs({ "Summon", "Upgrade", "Sell", "Target" }) do
+        if not R[n] then missing[#missing + 1] = n end
+    end
+    if #missing > 0 then
+        Log("[!] Remote tidak ketemu: " .. table.concat(missing, ", "))
+    else
+        remoteKind[R.Summon] = "place"
+        remoteKind[R.Upgrade] = "upgrade"
+        remoteKind[R.Sell] = "sell"
+        remoteKind[R.Target] = "target"
+        hookOK = installHook()
+        Log(hookOK and "Remote tower OK, hook record aktif (standby)." or "[!] hookmetamethod tidak ada, Record tidak bisa dipakai")
+    end
+    pcall(watchEndRemotes)
+
+    if cfg.autoRejoin and cfg.selected then
+        Log("Auto Play saat rejoin: memuat makro '" .. cfg.selected .. "'")
+        if loadMacro(cfg.selected) then startPlay() end
+    end
+end)
+
+----------------------------------------------------------------
+-- WATCHDOG: buat ulang UI kalau dihapus game / anti-cheat
+----------------------------------------------------------------
+task.spawn(function()
+    while ALIVE do
+        task.wait(1)
+        local bad = (not gui) or (not gui.Parent) or (not gui:IsDescendantOf(game))
+        if bad then
+            local wasOpen = false
+            pcall(function() wasOpen = main and main.Visible end)
+            local ok, err = pcall(buildUI, wasOpen)
+            Log(ok and "[!] UI sempat hilang, dibuat ulang otomatis" or ("[!] Gagal buat ulang UI: " .. tostring(err)))
+        end
+    end
+end)
+
+----------------------------------------------------------------
+-- RELOAD OTOMATIS SAAT TELEPORT (Play Again / pindah server)
+-- Simpan salinan script ini di: <workspace Delta>/TDMacro/TDMacro.lua
+----------------------------------------------------------------
+local function queueReload()
+    if not queue_on_teleport then return end
+    local p = CONFIG.Folder .. "/TDMacro.lua"
+    if hasFS and isfile(p) then
+        pcall(queue_on_teleport, 'loadstring(readfile("' .. p .. '"))()')
+    end
+end
+conns[#conns + 1] = LP.OnTeleport:Connect(queueReload)
+queueReload()
+if queue_on_teleport and hasFS and not isfile(CONFIG.Folder .. "/TDMacro.lua") then
+    Log("[!] Agar script hidup lagi setelah teleport, simpan script ini sebagai TDMacro/TDMacro.lua di folder workspace Delta")
+end
+
+
+----------------------------------------------------------------
+-- AUTO VOTE MAP: kirim vote saat layar "Choose Game" muncul
+----------------------------------------------------------------
+task.spawn(function()
+    local tries, lastSend, wasPresent = 0, 0, false
+    while ALIVE do
+        task.wait(1)
+        pcall(function()
+            if not cfg.autoVote then tries, wasPresent = 0, false return end
+            if votePresent() then
+                if not wasPresent then
+                    wasPresent, tries = true, 0
+                    lastSend = os.clock() - 5
+                    Log("Layar vote map terdeteksi")
+                end
+                if tries < 3 and os.clock() - lastSend >= 6 then
+                    tries = tries + 1
+                    lastSend = os.clock()
+                    sendVote()
+                end
+            else
+                wasPresent = false
+            end
+        end)
+    end
+end)
