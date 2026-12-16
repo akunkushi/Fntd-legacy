@@ -7,6 +7,9 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.5  - Fix place ditolak server walau argumen sama persis: Record kini menangkap remote LAIN yang dikirim
+            game sampai 6 detik sebelum place (mis. update posisi/ghost), menyimpannya di step place, lalu
+            mengirimnya ulang sebelum place saat Play (mode 0). Log: [REC] Sebelum place / [SEND] pre-remote.
     v1.4  - Fix place tidak jalan setelah v1.3: argumen Instance disimpan lewat path & dicari ulang saat play,
             play mencoba bertahap (semua argumen -> hanya argumen valid -> nama+CFrame saja) dan mencatat
             mode yang berhasil; log [REC] Place args kini menampilkan nilai tiap argumen, log [SEND] saat play.
@@ -22,7 +25,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.4"
+local VERSION = "1.5"
 
 
 ----------------------------------------------------------------
@@ -66,7 +69,7 @@ local state = {
     recording = false, playing = false, loopRunning = false,
     speedVoted = false,
     ended = false, endedAt = 0, remoteEnded = false, playAgainTries = 0, lastPlayAgain = 0,
-    loaded = nil, rec = nil, queue = {}, busy = false,
+    loaded = nil, rec = nil, queue = {}, busy = false, recent = {},
     progress = "-",
 }
 local cfg = {
@@ -506,10 +509,24 @@ local function processEvent(ev)
         for _, o in ipairs(newI) do register(id, o) end
         for _, o in ipairs(diffNew(ev.name, ev.baseline, pos)) do register(id, o) end
         cost = (type(cost) == "number") and cost or 0
+        local prePack = {}
+        for _, e in ipairs(ev.pre or {}) do
+            local encArgs, allOk, descs = {}, true, {}
+            local n = e.args.n or #e.args
+            for i = 1, n do
+                local enc, okEnc = encodeArg(e.args[i])
+                encArgs[i] = enc
+                if not okEnc then allOk = false end
+                descs[i] = describeArg(e.args[i])
+            end
+            Log(("[REC] Sebelum place: %s (%s)%s"):format(e.path, table.concat(descs, ", "), allOk and "" or " [argumen tidak bisa disimpan, dilewati]"))
+            if allOk then prePack[#prePack + 1] = { path = e.path, args = encArgs, n = n } end
+        end
+        if #(ev.pre or {}) == 0 then Log("[REC] Tidak ada remote lain sebelum place (6 detik terakhir)") end
         rec.steps[#rec.steps + 1] = {
             t = "place", id = id, name = ev.name, cf = { ev.cf:GetComponents() },
             wave = ev.wave, cash = ev.cash, cost = cost,
-            ex = (ev.extra and #ev.extra > 0) and ev.extra or nil, exn = ev.extra and #ev.extra or 0,
+            ex = (ev.extra and #ev.extra > 0) and ev.extra or nil, exn = ev.extra and #ev.extra or 0, pre = (#prePack > 0) and prePack or nil,
         }
         Log(("[REC] #%d Place %s (%.1f, %.1f, %.1f) cost $%s"):format(#rec.steps, ev.name, pos.X, pos.Y, pos.Z, fmtNum(cost)))
         Log("[REC] Place args: " .. table.concat(ev.argInfo or {}, ", "))
@@ -564,11 +581,46 @@ local function processEvent(ev)
     end
 end
 
+-- FIX v1.5: tangkap remote lain (bukan Summon/Upgrade/Sell/Target) yang dikirim game saat Record
+local PRE_SKIP = { "vote", "speed", "playagain", "ping" }
+local function noteOther(remote, args)
+    local ok, path = pcall(function() return remote:GetFullName() end)
+    if not ok or not remote:IsDescendantOf(RS) then return end
+    local lp = path:lower()
+    for _, k in ipairs(PRE_SKIP) do if lp:find(k, 1, true) then return end end
+    local now, r = os.clock(), state.recent
+    for i = #r, 1, -1 do
+        if r[i].remote == remote then
+            if now - r[i].t < 0.25 then
+                r[i].t, r[i].args = now, args -- panggilan beruntun: simpan yang terakhir
+                return
+            end
+            break
+        end
+    end
+    r[#r + 1] = { t = now, remote = remote, path = path, args = args }
+    while #r > 40 do table.remove(r, 1) end
+end
+
+local function snapshotPre()
+    local now, out, seen = os.clock(), {}, {}
+    local r = state.recent
+    for i = #r, 1, -1 do
+        local e = r[i]
+        if now - e.t <= 6 and not seen[e.remote] then
+            seen[e.remote] = true
+            table.insert(out, 1, e)
+        end
+    end
+    while #out > 8 do table.remove(out, 1) end
+    return out
+end
+
 -- dipanggil dari hook (di-defer, jadi tidak mengganggu FireServer asli)
 genv.FNTD_Handler = function(remote, args)
     if not state.recording then return end
     local kind = remoteKind[remote]
-    if not kind then return end
+    if not kind then noteOther(remote, args) return end
     local ev = { kind = kind, wave = state.wave, cash = state.cash, cashBase = state.cash, baseSpend = state.spend }
     if kind == "place" then
         local name, cf = args[1], args[2]
@@ -584,6 +636,7 @@ genv.FNTD_Handler = function(remote, args)
             if not okEnc then ev.skipped = ev.skipped + 1 end
         end
         ev.baseline = collectSet(name)
+        ev.pre = snapshotPre()
     else
         local inst = args[1]
         if typeof(inst) ~= "Instance" then return end
@@ -631,6 +684,7 @@ local function startRecord()
     end
     newSession()
     state.queue = {}
+    state.recent = {}
     state.rec = { steps = {} }
     state.recording = true
     Log("[REC] Record dimulai. Place/Upgrade/Sell/Target yang BERHASIL akan dicatat.")
@@ -676,7 +730,7 @@ local function execPlace(st, ctx)
     local ok = #late > 0
     local baseSpend = state.spend
     if not ok then
-        -- percobaan bertahap: 0 = semua argumen, 1 = hanya argumen valid, 2 = nama + CFrame saja
+        -- percobaan bertahap: 0 = pre-remote + semua argumen, 1 = hanya argumen valid (tanpa pre-remote), 2 = nama + CFrame saja
         ctx.try = (ctx.try or 0) + 1
         local mode = (ctx.try - 1) % 3
         ctx.mode = mode
@@ -688,6 +742,20 @@ local function execPlace(st, ctx)
                 if val ~= nil or mode == 0 then
                     n = n + 1
                     extra[n] = val
+                end
+            end
+        end
+        if mode == 0 and st.pre then
+            for _, e in ipairs(st.pre) do
+                local rem = decodeArg({ _t = "I", path = e.path })
+                if rem and rem:IsA("RemoteEvent") then
+                    local a, na = {}, (e.n or #e.args)
+                    for i = 1, na do a[i] = decodeArg(e.args[i]) end
+                    pcall(function() rem:FireServer(unpack(a, 1, na)) end)
+                    Log("[SEND] pre-remote " .. e.path)
+                    task.wait(0.1)
+                else
+                    Log("[!] pre-remote tidak ditemukan: " .. tostring(e.path))
                 end
             end
         end
