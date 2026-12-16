@@ -1,18 +1,19 @@
 --[[
-    TD MACRO  (Record / Play)  - untuk Delta Mobile
+    FNTD LEGACY  (Macro Record / Play)  - untuk Delta Mobile
     - Hanya mencatat: Place, Upgrade, Sell, Target (yang BERHASIL saja)
     - Playback berdasarkan CASH + WAVE (bukan waktu)
     - Koordinat place memakai CFrame persis seperti saat record (tidak terpengaruh gerak karakter)
-    - Save / Load / Delete, Auto Play saat rejoin, Auto Speed, Auto Play Again
+    - Save / Load / Delete, Auto Play saat rejoin, Auto Speed, Auto Play Again, Auto Vote Map
+    - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 ]]
 
 ----------------------------------------------------------------
 -- CONFIG (ubah kalau auto-detect salah)
 ----------------------------------------------------------------
 local CONFIG = {
-    Folder = "TDMacro",
-    CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Cash.Value end
-    WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Wave.Value end
+    Folder = "FNTD_Legacy",
+    CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
+    WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Values.Wave.Value end
     TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
     SellSuccessByCash = false, -- true = Sell dianggap sukses jika cash naik (pakai kalau deteksi sell gagal terus)
     EndKeywords = { "play again", "victory", "defeat", "game over", "you win", "you lose", "mission complete", "mission failed" },
@@ -24,7 +25,8 @@ local CONFIG = {
 -- INIT
 ----------------------------------------------------------------
 local genv = (getgenv and getgenv()) or _G
-if genv.TDMacro_Cleanup then pcall(genv.TDMacro_Cleanup) end
+if genv.TDMacro_Cleanup then pcall(genv.TDMacro_Cleanup) end -- matikan versi lama
+if genv.FNTD_Cleanup then pcall(genv.FNTD_Cleanup) end
 
 if not game:IsLoaded() then game.Loaded:Wait() end
 local Players = game:GetService("Players")
@@ -49,11 +51,12 @@ local state = {
     loaded = nil, rec = nil, queue = {}, busy = false,
     progress = "-",
 }
-local cfg = { autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
+local cfg = {
+    autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
     autoVote = false, voteMap = "1", voteNight = 1, voteDiff = 1,
-    cashPath = "", wavePath = "" }
+}
 
-local ourGui, uiAddLog, uiRefresh, uiRefreshList, uiUpdateToggles
+local ourGui, uiAddLog, uiRefresh, uiRefreshList
 local logLines = {}
 
 ----------------------------------------------------------------
@@ -69,7 +72,7 @@ local function Log(msg, fileOnly)
     local line = ("[%s] [W%d | $%s] %s"):format(os.date("%H:%M:%S"), state.wave, fmtNum(state.cash), tostring(msg))
     if appendfile then pcall(appendfile, CONFIG.Folder .. "/log.txt", line .. "\n") end
     if fileOnly then return end
-    print("[TDMacro] " .. line)
+    print("[FNTD Legacy] " .. line)
     logLines[#logLines + 1] = line
     if #logLines > 300 then table.remove(logLines, 1) end
     if uiAddLog then pcall(uiAddLog, line) end
@@ -471,7 +474,7 @@ local function processEvent(ev)
 end
 
 -- dipanggil dari hook (di-defer, jadi tidak mengganggu FireServer asli)
-genv.TDMacro_Handler = function(remote, args)
+genv.FNTD_Handler = function(remote, args)
     if not state.recording then return end
     local kind = remoteKind[remote]
     if not kind then return end
@@ -493,13 +496,13 @@ genv.TDMacro_Handler = function(remote, args)
 end
 
 local function installHook()
-    if genv.TDMacro_HookInstalled then return true end
+    if genv.FNTD_HookInstalled then return true end
     if not (hookmetamethod and getnamecallmethod) then return false end
     local old
     local fn = function(self, ...)
         local m = getnamecallmethod()
         if m == "FireServer" then
-            local h = genv.TDMacro_Handler
+            local h = genv.FNTD_Handler
             if h and not checkcaller() then
                 local args = { ... }
                 task.defer(h, self, args)
@@ -509,7 +512,7 @@ local function installHook()
         return old(self, ...)
     end
     old = hookmetamethod(game, "__namecall", newcclosure and newcclosure(fn) or fn)
-    genv.TDMacro_HookInstalled = true
+    genv.FNTD_HookInstalled = true
     return true
 end
 
@@ -693,7 +696,7 @@ local function playLoop()
             break
         end
         -- tunggu match mulai (wave >= 1) kalau wave terdeteksi
-        while ALIVE and state.playing and genv.TDMacro_WaveKnown and state.wave < 1 do task.wait(0.25) end
+        while ALIVE and state.playing and genv.FNTD_WaveKnown and state.wave < 1 do task.wait(0.25) end
         if not (ALIVE and state.playing) then break end
         local myMatch = state.matchId
         local res = runMacro(m, myMatch)
@@ -829,104 +832,8 @@ local function deleteMacro(name)
 end
 
 ----------------------------------------------------------------
--- UI
+-- VOTE MAP + DETEKSI LAYAR (scanner ringan dengan cache)
 ----------------------------------------------------------------
-local function instPath(o)
-    local parts, cur = {}, o
-    while cur and cur ~= game do
-        local par, k, idx = cur.Parent, 0, 1
-        if par then
-            for _, c in ipairs(par:GetChildren()) do
-                if c.Name == cur.Name then
-                    k = k + 1
-                    if c == cur then idx = k end
-                end
-            end
-        end
-        table.insert(parts, 1, cur.Name .. "#" .. idx)
-        cur = par
-    end
-    return table.concat(parts, "/")
-end
-
-local function waveFromText(t)
-    return tonumber(t:match("[Ww][Aa][Vv][Ee]%D*(%d+)") or t:match("(%d+)"))
-end
-
-local function resolveSource(spec, kind)
-    local pathStr, attr = spec:match("^(.-)@(.+)$")
-    if not pathStr then pathStr = spec end
-    local cur = game
-    for part in pathStr:gmatch("[^/]+") do
-        local name, idx = part:match("^(.*)#(%d+)$")
-        name = name or part
-        idx = tonumber(idx) or 1
-        local found, k = nil, 0
-        for _, c in ipairs(cur:GetChildren()) do
-            if c.Name == name then
-                k = k + 1
-                if k == idx then found = c break end
-            end
-        end
-        if not found then return nil end
-        cur = found
-    end
-    local o = cur
-    if attr then return function() return tonumber(o:GetAttribute(attr)) end end
-    if o:IsA("ValueBase") then return function() return tonumber(o.Value) end end
-    if o:IsA("TextLabel") or o:IsA("TextButton") then
-        if kind == "cash" then return function() return parseNum(o.Text) end end
-        return function() return waveFromText(o.Text) end
-    end
-    return nil
-end
-
-local function scanCandidates(kind)
-    local out = {}
-    local hints = (kind == "cash") and { "cash", "money", "coin", "gold" } or { "wave", "round" }
-    local function hinted(str)
-        str = tostring(str or ""):lower()
-        for _, h in ipairs(hints) do if str:find(h, 1, true) then return true end end
-        return false
-    end
-    local function add(spec, val, desc)
-        if #out < 40 then out[#out + 1] = { spec = spec, val = val, desc = desc } end
-    end
-    for _, root in ipairs({ LP, RS, workspace }) do
-        pcall(function()
-            for k, v in pairs(root:GetAttributes()) do
-                if type(v) == "number" and hinted(k) then add(instPath(root) .. "@" .. k, v, root:GetFullName() .. " @" .. k) end
-            end
-            for _, d in ipairs(root:GetDescendants()) do
-                if (d:IsA("NumberValue") or d:IsA("IntValue")) and hinted(d.Name) then
-                    add(instPath(d), d.Value, d:GetFullName())
-                end
-            end
-        end)
-    end
-    local pg = LP:FindFirstChild("PlayerGui")
-    if pg then
-        pcall(function()
-            for _, o in ipairs(pg:GetDescendants()) do
-                if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isOurs(o) and o.Text ~= "" and #o.Text <= 30 then
-                    local v, ok
-                    if kind == "cash" then
-                        v = parseNum(o.Text)
-                        ok = v and (hinted(o.Name) or hinted(o.Parent and o.Parent.Name) or o.Text:find("%$"))
-                    else
-                        v = waveFromText(o.Text)
-                        ok = v and (hinted(o.Name) or o.Text:lower():find("wave"))
-                    end
-                    if ok then
-                        add(instPath(o), v, o:GetFullName() .. '  "' .. o.Text .. '"' .. (guiVisible(o) and "" or " (hidden)"))
-                    end
-                end
-            end
-        end)
-    end
-    return out
-end
-
 local DIFF_NAMES = { "Easy", "Medium", "Hard", "Impossible", "Nightmare" }
 
 local function sendVote()
@@ -971,6 +878,9 @@ end
 local function votePresent() refreshGuiCache() return guiCache.vote end
 local function endPresentText() refreshGuiCache() return guiCache.endText end
 
+----------------------------------------------------------------
+-- UI
+----------------------------------------------------------------
 local C = {
     bg = Color3.fromRGB(22, 22, 28), panel = Color3.fromRGB(40, 40, 52), acc = Color3.fromRGB(88, 101, 242),
     red = Color3.fromRGB(200, 60, 60), green = Color3.fromRGB(46, 160, 90),
@@ -1053,7 +963,7 @@ local function buildUI(keepOpen)
     if gui then pcall(function() gui:Destroy() end) end
     logLabels, logOrder, toggleUpdaters = {}, 0, {}
     gui = mk("ScreenGui", {
-        Name = "TDM_" .. tostring(math.random(1000, 9999)), ResetOnSpawn = false,
+        Name = "FNTD_" .. tostring(math.random(1000, 9999)), ResetOnSpawn = false,
         ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 9999, IgnoreGuiInset = true,
     })
     pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui) end end)
@@ -1074,14 +984,14 @@ local function buildUI(keepOpen)
     mk("UIStroke", { Color = C.acc, Thickness = 1.5 }, main)
 
     local header = mk("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1 }, main)
-    label(header, "TD Macro", UDim2.fromOffset(10, 0), UDim2.fromOffset(80, 32), 14).Font = Enum.Font.GothamBold
-    statusLbl = label(header, "W0 | $0", UDim2.fromOffset(92, 0), UDim2.fromOffset(170, 32), 12)
+    label(header, "FNTD Legacy", UDim2.fromOffset(10, 0), UDim2.fromOffset(106, 32), 14).Font = Enum.Font.GothamBold
+    statusLbl = label(header, "W0 | $0", UDim2.fromOffset(120, 0), UDim2.fromOffset(146, 32), 12)
     statusLbl.TextColor3 = C.dim
     local minBtn = btn(header, "-", UDim2.fromOffset(272, 4), UDim2.fromOffset(32, 24), C.panel)
 
     -- Mini icon
     mini = mk("TextButton", {
-        Text = "TD", Size = UDim2.fromOffset(46, 46), Position = UDim2.fromOffset(10, 140),
+        Text = "FN", Size = UDim2.fromOffset(46, 46), Position = UDim2.fromOffset(10, 140),
         BackgroundColor3 = C.acc, TextColor3 = C.txt, Font = Enum.Font.GothamBold, TextSize = 16,
         BorderSizePixel = 0, AutoButtonColor = false,
     }, gui)
@@ -1142,63 +1052,7 @@ local function buildUI(keepOpen)
     toggle(94, "Auto Vote Speed (wave 1)", "autoSpeed")
     toggle(130, "Auto Play Again", "autoPlayAgain")
     toggle(166, "Auto Play saat Rejoin", "autoRejoin")
-    local pick = mk("Frame", {
-        Size = UDim2.fromOffset(294, 258), Position = UDim2.fromOffset(8, 68), BackgroundColor3 = C.bg,
-        Visible = false, Active = true, ZIndex = 5, BorderSizePixel = 0,
-    }, main)
-    corner(pick, 8)
-    local pickTitle = label(pick, "", UDim2.fromOffset(4, 0), UDim2.fromOffset(286, 22), 12)
-    local pickList = mk("ScrollingFrame", {
-        Size = UDim2.fromOffset(294, 192), Position = UDim2.fromOffset(0, 26), BackgroundColor3 = C.panel,
-        BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
-    }, pick)
-    corner(pickList, 8)
-    mk("UIListLayout", { Padding = UDim.new(0, 4) }, pickList)
-    mk("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4) }, pickList)
-    local pickClose = btn(pick, "Tutup", UDim2.fromOffset(0, 224), UDim2.fromOffset(294, 30), C.panel)
-    conns[#conns + 1] = pickClose.Activated:Connect(function() pick.Visible = false end)
-
-    local function clearPick()
-        for _, c in ipairs(pickList:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
-    end
-    local function openPicker(kind)
-        local key = (kind == "cash") and "cashPath" or "wavePath"
-        pickTitle.Text = (kind == "cash" and "Pilih sumber CASH" or "Pilih sumber WAVE") .. " - tap yang nilainya cocok"
-        clearPick()
-        pick.Visible = true
-        local function reset()
-            if kind == "cash" then state.resetCash = true else state.resetWave = true end
-        end
-        local auto = btn(pickList, "Auto-detect (default)", UDim2.new(), UDim2.new(1, -10, 0, 30), C.acc)
-        auto.LayoutOrder = 0
-        auto.Activated:Connect(function()
-            cfg[key] = ""; saveSettings(); reset(); pick.Visible = false
-            Log("Sumber " .. kind .. " = auto-detect")
-        end)
-        task.spawn(function()
-            local cands = scanCandidates(kind)
-            if #cands == 0 then
-                pickTitle.Text = "Tidak ada kandidat ditemukan"
-            end
-            for i, c in ipairs(cands) do
-                local b = btn(pickList, fmtNum(c.val) .. "  |  " .. c.desc:sub(-70), UDim2.new(), UDim2.new(1, -10, 0, 44), C.bg)
-                b.LayoutOrder = i
-                b.TextSize = 11
-                b.TextWrapped = true
-                b.TextXAlignment = Enum.TextXAlignment.Left
-                b.Activated:Connect(function()
-                    cfg[key] = c.spec; saveSettings(); reset(); pick.Visible = false
-                    Log(("Sumber %s dipilih: %s (nilai %s)"):format(kind, c.desc:sub(-70), fmtNum(c.val)))
-                end)
-            end
-            Log(("Scan %s: %d kandidat"):format(kind, #cands))
-        end)
-    end
-    local bPickCash = btn(pk, "Pilih Cash", UDim2.fromOffset(0, 204), UDim2.fromOffset(143, 30), C.panel)
-    local bPickWave = btn(pk, "Pilih Wave", UDim2.fromOffset(151, 204), UDim2.fromOffset(143, 30), C.panel)
-    conns[#conns + 1] = bPickCash.Activated:Connect(function() openPicker("cash") end)
-    conns[#conns + 1] = bPickWave.Activated:Connect(function() openPicker("wave") end)
-    local hint = label(pk, "'-' = minimize, ikon TD = buka lagi", UDim2.fromOffset(2, 238), UDim2.fromOffset(290, 18), 11)
+    local hint = label(pk, "Tombol '-' di kanan atas = minimize. Tap ikon FN untuk membuka lagi.", UDim2.fromOffset(2, 206), UDim2.fromOffset(290, 40), 11)
     hint.TextColor3 = C.dim
 
     conns[#conns + 1] = recBtn.Activated:Connect(function()
@@ -1386,18 +1240,11 @@ task.spawn(function()
     while ALIVE do
         local now = os.clock()
         pcall(function()
-            if state.resetCash then getCash = nil; lastCashDet = 0; state.resetCash = false; state.cash = 0 end
-            if state.resetWave then getWave = nil; genv.TDMacro_WaveKnown = false; lastWaveDet = 0; state.resetWave = false end
             if not getCash and now - lastCashDet > 3 then
                 lastCashDet = now
-                local manual = (cfg.cashPath ~= "") and resolveSource(cfg.cashPath, "cash") or nil
                 if CONFIG.CashGetter then
                     getCash = CONFIG.CashGetter
-                elseif manual then
-                    getCash = manual
-                    Log("Cash dari pilihan manual")
                 else
-                    if cfg.cashPath ~= "" and now - lastCashWarn > 20 then Log("[!] Sumber cash pilihan tidak ketemu, pakai auto-detect") end
                     local g, src = detectCash()
                     if g then getCash = g; Log("Cash terdeteksi dari: " .. src)
                     elseif now - lastCashWarn > 20 then lastCashWarn = now; Log("[!] Cash belum ketemu (isi CONFIG.CashGetter jika perlu)") end
@@ -1405,17 +1252,12 @@ task.spawn(function()
             end
             if not getWave and now - lastWaveDet > 3 then
                 lastWaveDet = now
-                local manualW = (cfg.wavePath ~= "") and resolveSource(cfg.wavePath, "wave") or nil
                 if CONFIG.WaveGetter then
                     getWave = CONFIG.WaveGetter
-                    genv.TDMacro_WaveKnown = true
-                elseif manualW then
-                    getWave = manualW
-                    genv.TDMacro_WaveKnown = true
-                    Log("Wave dari pilihan manual")
+                    genv.FNTD_WaveKnown = true
                 else
                     local g, src = detectWave()
-                    if g then getWave = g; genv.TDMacro_WaveKnown = true; Log("Wave terdeteksi dari: " .. src)
+                    if g then getWave = g; genv.FNTD_WaveKnown = true; Log("Wave terdeteksi dari: " .. src)
                     elseif now - lastWaveWarn > 20 then lastWaveWarn = now; Log("[!] Wave belum ketemu (isi CONFIG.WaveGetter jika perlu)") end
                 end
             end
@@ -1443,7 +1285,7 @@ task.spawn(function()
                     badWave = 0
                 else
                     badWave = badWave + 1
-                    if badWave > 200 then getWave = nil; genv.TDMacro_WaveKnown = false; badWave = 0 end
+                    if badWave > 200 then getWave = nil; genv.FNTD_WaveKnown = false; badWave = 0 end
                 end
             end
 
@@ -1474,9 +1316,8 @@ task.spawn(function()
 end)
 
 ----------------------------------------------------------------
--- DETEKSI AKHIR MATCH + AUTO PLAY AGAIN
+-- AKHIR MATCH + AUTO PLAY AGAIN
 ----------------------------------------------------------------
-
 task.spawn(function()
     while ALIVE do
         task.wait(1.5)
@@ -1531,21 +1372,72 @@ local function watchEndRemotes()
 end
 
 ----------------------------------------------------------------
+-- AUTO VOTE MAP: kirim vote saat layar "Choose Game" muncul
+----------------------------------------------------------------
+task.spawn(function()
+    local tries, lastSend, wasPresent = 0, 0, false
+    while ALIVE do
+        task.wait(1)
+        pcall(function()
+            if not cfg.autoVote then tries, wasPresent = 0, false return end
+            if votePresent() then
+                if not wasPresent then
+                    wasPresent, tries = true, 0
+                    lastSend = os.clock() - 5
+                    Log("Layar vote map terdeteksi")
+                end
+                if tries < 3 and os.clock() - lastSend >= 6 then
+                    tries = tries + 1
+                    lastSend = os.clock()
+                    sendVote()
+                end
+            else
+                wasPresent = false
+            end
+        end)
+    end
+end)
+
+----------------------------------------------------------------
 -- START
 ----------------------------------------------------------------
+-- migrasi makro dari folder lama "TDMacro" (kalau ada)
+pcall(function()
+    if hasFS and isfolder("TDMacro") then
+        ensureFolder()
+        for _, f in ipairs(listfiles("TDMacro")) do
+            local n = f:match("([^/\\]+%.json)$")
+            if n and not isfile(CONFIG.Folder .. "/" .. n) then
+                writefile(CONFIG.Folder .. "/" .. n, readfile(f))
+            end
+        end
+    end
+end)
+
+-- rapikan log.txt kalau terlalu besar
+pcall(function()
+    ensureFolder()
+    local p = CONFIG.Folder .. "/log.txt"
+    if isfile(p) then
+        local d = readfile(p)
+        if #d > 200000 then writefile(p, d:sub(-100000)) end
+    end
+end)
+
 loadSettings()
 uiSelected = cfg.selected
 buildUI()
 
-genv.TDMacro_Cleanup = function()
+genv.FNTD_Cleanup = function()
     ALIVE = false
     state.recording, state.playing = false, false
-    genv.TDMacro_Handler = nil
+    genv.FNTD_Handler = nil
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     if gui then pcall(function() gui:Destroy() end) end
 end
 
-Log("TD Macro siap. UI diminimize otomatis - tap ikon 'TD' untuk membuka.")
+Log("=== SESSION START (script dijalankan) ===", true)
+Log("FNTD Legacy siap. UI diminimize otomatis - tap ikon 'FN' untuk membuka.")
 if not hasFS then Log("[!] File system tidak tersedia: Save/Load tidak jalan") end
 
 task.spawn(function()
@@ -1603,62 +1495,23 @@ end)
 
 ----------------------------------------------------------------
 -- RELOAD OTOMATIS SAAT TELEPORT (Play Again / pindah server)
--- Simpan salinan script ini di: <workspace Delta>/TDMacro/TDMacro.lua
+-- Simpan salinan script ini di: <workspace Delta>/FNTD_Legacy/FNTD_Legacy.lua
 ----------------------------------------------------------------
 local function queueReload()
     if not queue_on_teleport then return end
-    local p = CONFIG.Folder .. "/TDMacro.lua"
+    local p = CONFIG.Folder .. "/FNTD_Legacy.lua"
     if hasFS and isfile(p) then
         pcall(queue_on_teleport, 'loadstring(readfile("' .. p .. '"))()')
     end
 end
-conns[#conns + 1] = LP.OnTeleport:Connect(queueReload)
+conns[#conns + 1] = LP.OnTeleport:Connect(function(st)
+    Log("Teleport state: " .. tostring(st), true)
+    queueReload()
+end)
 queueReload()
-if queue_on_teleport and hasFS and not isfile(CONFIG.Folder .. "/TDMacro.lua") then
-    Log("[!] Agar script hidup lagi setelah teleport, simpan script ini sebagai TDMacro/TDMacro.lua di folder workspace Delta")
+if queue_on_teleport and hasFS and not isfile(CONFIG.Folder .. "/FNTD_Legacy.lua") then
+    Log("[!] Agar script hidup lagi setelah teleport, simpan script ini sebagai FNTD_Legacy/FNTD_Legacy.lua di folder workspace Delta")
 end
-
-
-----------------------------------------------------------------
--- AUTO VOTE MAP: kirim vote saat layar "Choose Game" muncul
-----------------------------------------------------------------
-task.spawn(function()
-    local tries, lastSend, wasPresent = 0, 0, false
-    while ALIVE do
-        task.wait(1)
-        pcall(function()
-            if not cfg.autoVote then tries, wasPresent = 0, false return end
-            if votePresent() then
-                if not wasPresent then
-                    wasPresent, tries = true, 0
-                    lastSend = os.clock() - 5
-                    Log("Layar vote map terdeteksi")
-                end
-                if tries < 3 and os.clock() - lastSend >= 6 then
-                    tries = tries + 1
-                    lastSend = os.clock()
-                    sendVote()
-                end
-            else
-                wasPresent = false
-            end
-        end)
-    end
-end)
-
-
-----------------------------------------------------------------
--- DIAGNOSTIK: log tersimpan di TDMacro/log.txt
-----------------------------------------------------------------
-pcall(function()
-    local p = CONFIG.Folder .. "/log.txt"
-    if isfile(p) then
-        local d = readfile(p)
-        if #d > 200000 then writefile(p, d:sub(-100000)) end
-    end
-end)
-Log("=== SESSION START (script dijalankan) ===", true)
-conns[#conns + 1] = LP.OnTeleport:Connect(function(st) Log("Teleport state: " .. tostring(st), true) end)
 conns[#conns + 1] = Players.PlayerRemoving:Connect(function(pl)
     if pl == LP then Log("LocalPlayer keluar dari game", true) end
 end)
