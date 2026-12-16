@@ -1,5 +1,5 @@
 --[[
-    FNTD LEGACY  (Macro Record / Play)  - untuk Delta Mobile
+    FNTD LEGACY V2 (Macro Record / Play)  - untuk Delta Mobile
     - Hanya mencatat: Place, Upgrade, Sell, Target (yang BERHASIL saja)
     - Playback berdasarkan CASH + WAVE (bukan waktu)
     - Koordinat place memakai CFrame persis seperti saat record (tidak terpengaruh gerak karakter)
