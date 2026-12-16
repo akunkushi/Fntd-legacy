@@ -1,11 +1,23 @@
 --[[
-    FNTD LEGACY V2 (Macro Record / Play)  - untuk Delta Mobile
+    FNTD LEGACY  (Macro Record / Play)  - untuk Delta Mobile
     - Hanya mencatat: Place, Upgrade, Sell, Target (yang BERHASIL saja)
     - Playback berdasarkan CASH + WAVE (bukan waktu)
     - Koordinat place memakai CFrame persis seperti saat record (tidak terpengaruh gerak karakter)
     - Save / Load / Delete, Auto Play saat rejoin, Auto Speed, Auto Play Again, Auto Vote Map
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
+
+    CHANGELOG
+    v1.2  - Fix place gagal saat play: biaya terbaca utuh (cash beranimasi digabung jadi satu pengeluaran),
+            argumen tambahan remote place ikut direkam & dikirim ulang, log diagnosa saat place gagal.
+          - Fix sell tidak terbaca saat record: deteksi lewat keluar dari game / cash naik (refund),
+            timeout lebih lama, radius pencocokan tower 6 -> 15. (Makro lama perlu direkam ulang)
+    v1.1  - Fix Auto Play saat Rejoin: makro terpilih sekarang tersimpan & dimuat ulang
+            (loadSettings membaca key "selected", pilihan di daftar langsung disimpan, log validasi rejoin).
+    v1.0  - Versi awal.
 ]]
+
+local VERSION = "1.2"
+
 
 ----------------------------------------------------------------
 -- CONFIG (ubah kalau auto-detect salah)
@@ -15,7 +27,7 @@ local CONFIG = {
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
     WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Values.Wave.Value end
     TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
-    SellSuccessByCash = false, -- true = Sell dianggap sukses jika cash naik (pakai kalau deteksi sell gagal terus)
+    SellSuccessByCash = true,  -- true = Sell juga dianggap sukses jika cash naik (refund). Matikan jika sering salah catat
     EndKeywords = { "play again", "victory", "defeat", "game over", "you win", "you lose", "mission complete", "mission failed" },
     VoteKeywords = { "choose game", "choose night" }, -- teks layar vote map
     EndRemoteWords = { "gameend", "matchend", "gameover", "victory", "defeat" },
@@ -43,7 +55,7 @@ local hasFS = (writefile and readfile and isfile and isfolder and makefolder and
 
 local state = {
     cash = 0, wave = 0,
-    spend = 0, spendLog = {}, claimed = 0, ignoreSpendUntil = 0,
+    spend = 0, spendLog = {}, claimed = 0, ignoreSpendUntil = 0, lastDropAt = 0,
     matchId = 1,
     recording = false, playing = false, loopRunning = false,
     speedVoted = false,
@@ -204,6 +216,9 @@ end
 local function claimSpend(base)
     local s = math.max(base, state.claimed) + 1
     if state.spend >= s then
+        -- FIX: tunggu cash berhenti turun (cash yang beranimasi turun bertahap
+        -- bikin biaya terbaca jauh lebih kecil dari harga asli)
+        if s == state.spend and os.clock() - state.lastDropAt < 0.45 then return nil end
         state.claimed = s
         return state.spendLog[s] or 1
     end
@@ -332,7 +347,7 @@ local function idOfInst(inst)
         for i, t in ipairs(S.towers) do
             if t.name == inst.Name and not t.sold then
                 local d = (t.pos - p).Magnitude
-                if d <= 6 and (not bd or d < bd) then best, bd = i, d end
+                if d <= 15 and (not bd or d < bd) then best, bd = i, d end
             end
         end
         if best then register(best, inst) return best end
@@ -377,7 +392,7 @@ local function resolveTower(id, preferNil)
     for _, o in ipairs(collect(t.name)) do
         if not S.instToId[o] and alive(o) then
             local pv = getPivot(o)
-            if pv and (pv - t.pos).Magnitude <= 6 then register(id, o) end
+            if pv and (pv - t.pos).Magnitude <= 15 then register(id, o) end
         end
     end
     return pickInst(t, preferNil)
@@ -391,6 +406,18 @@ local function pollUntil(timeout, fn)
         task.wait(0.15)
     end
     return fn()
+end
+
+-- FIX: Sell dianggap berhasil kalau instance mati, keluar dari game
+-- (Parent=nil tanpa Destroy tidak terdeteksi oleh alive()), atau cash naik (refund).
+local function sellGone(inst, snap, id, cashBase, inWorld)
+    if anyDied(snap, id) or (not alive(inst)) then return true end
+    if inWorld then
+        local ok, inGame = pcall(function() return inst:IsDescendantOf(game) end)
+        if ok and not inGame then return true end
+    end
+    if CONFIG.SellSuccessByCash and state.cash > cashBase + 0.5 then return true end
+    return false
 end
 
 ----------------------------------------------------------------
@@ -427,8 +454,12 @@ local function processEvent(ev)
         rec.steps[#rec.steps + 1] = {
             t = "place", id = id, name = ev.name, cf = { ev.cf:GetComponents() },
             wave = ev.wave, cash = ev.cash, cost = cost,
+            ex = (ev.extra and #ev.extra > 0) and ev.extra or nil,
         }
         Log(("[REC] #%d Place %s (%.1f, %.1f, %.1f) cost $%s"):format(#rec.steps, ev.name, pos.X, pos.Y, pos.Z, fmtNum(cost)))
+        if (ev.extra and #ev.extra > 0) or (ev.skipped and ev.skipped > 0) then
+            Log(("[REC] Place punya argumen tambahan: %d disimpan, %d tipe tidak didukung"):format(ev.extra and #ev.extra or 0, ev.skipped or 0))
+        end
         return
     end
 
@@ -455,9 +486,8 @@ local function processEvent(ev)
         Log(("[REC] #%d Upgrade %s (tower #%d) cost $%s"):format(#rec.steps, tname, id, fmtNum(cost or 0)))
 
     elseif ev.kind == "sell" then
-        local ok = pollUntil(2.5, function()
-            return anyDied(ev.snap, id) or (not alive(ev.inst))
-                or (CONFIG.SellSuccessByCash and state.cash > ev.cashBase + 0.5)
+        local ok = pollUntil(4, function()
+            return sellGone(ev.inst, ev.snap, id, ev.cashBase, ev.inWorld)
         end)
         if not ok then
             Log(("[X] Sell %s #%d GAGAL (tidak dicatat)"):format(tname, id))
@@ -483,11 +513,23 @@ genv.FNTD_Handler = function(remote, args)
         local name, cf = args[1], args[2]
         if type(name) ~= "string" or typeof(cf) ~= "CFrame" then return end
         ev.name, ev.cf = name, cf
+        -- FIX: simpan argumen tambahan remote place (selain nama & CFrame) agar playback sama persis
+        ev.extra, ev.skipped = {}, 0
+        for i = 3, #args do
+            local v = args[i]
+            local tv = type(v)
+            if tv == "string" or tv == "number" or tv == "boolean" then
+                ev.extra[#ev.extra + 1] = v
+            else
+                ev.skipped = ev.skipped + 1
+            end
+        end
         ev.baseline = collectSet(name)
     else
         local inst = args[1]
         if typeof(inst) ~= "Instance" then return end
         ev.inst = inst
+        ev.inWorld = inst:IsDescendantOf(game)
         ev.nilArg = (inst.Parent == nil)
         ev.baseSig = signature(inst)
         ev.snap = snapAlive()
@@ -575,7 +617,7 @@ local function execPlace(st, ctx)
     local ok = #late > 0
     local baseSpend = state.spend
     if not ok then
-        R.Summon:FireServer(st.name, cf)
+        R.Summon:FireServer(st.name, cf, unpack(st.ex or {}))
         ok = pollUntil(2.5, function()
             local n = diffNew(st.name, ctx.baseline, pos)
             if #n > 0 then late = n return true end
@@ -585,7 +627,10 @@ local function execPlace(st, ctx)
     else
         claimSpend(baseSpend)
     end
-    if not ok then return false end
+    if not ok then
+        Log(("[!] Place %s: perintah terkirim tapi tower tidak muncul & cash tidak turun (cash=$%s, biaya rekaman=$%s)"):format(st.name, fmtNum(state.cash), fmtNum(st.cost or 0)))
+        return false
+    end
     S.towers[st.id] = S.towers[st.id] or { name = st.name, pos = pos, insts = {} }
     for _, o in ipairs(late) do register(st.id, o) end
     task.wait(0.35)
@@ -616,11 +661,11 @@ local function execSell(st, ctx)
     end
     local snap = snapAlive()
     local cashBase = state.cash
+    local inWorld = inst:IsDescendantOf(game)
     R.Sell:FireServer(inst)
     ctx.fired = true
-    local ok = pollUntil(2, function()
-        return anyDied(snap, st.id) or (not alive(inst))
-            or (CONFIG.SellSuccessByCash and state.cash > cashBase + 0.5)
+    local ok = pollUntil(3, function()
+        return sellGone(inst, snap, st.id, cashBase, inWorld)
     end)
     if ok then
         S.towers[st.id].sold = true
@@ -989,8 +1034,8 @@ local function buildUI(keepOpen)
     mk("UIStroke", { Color = C.acc, Thickness = 1.5 }, main)
 
     local header = mk("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1 }, main)
-    label(header, "FNTD Legacy", UDim2.fromOffset(10, 0), UDim2.fromOffset(106, 32), 14).Font = Enum.Font.GothamBold
-    statusLbl = label(header, "W0 | $0", UDim2.fromOffset(120, 0), UDim2.fromOffset(146, 32), 12)
+    label(header, "FNTD Legacy v" .. VERSION, UDim2.fromOffset(10, 0), UDim2.fromOffset(124, 32), 13).Font = Enum.Font.GothamBold
+    statusLbl = label(header, "W0 | $0", UDim2.fromOffset(136, 0), UDim2.fromOffset(130, 32), 12)
     statusLbl.TextColor3 = C.dim
     local minBtn = btn(header, "-", UDim2.fromOffset(272, 4), UDim2.fromOffset(32, 24), C.panel)
 
@@ -1283,9 +1328,17 @@ task.spawn(function()
                 local ok, c = pcall(getCash)
                 if ok and type(c) == "number" then
                     if c < state.cash and now > state.ignoreSpendUntil then
-                        state.spend = state.spend + 1
-                        state.spendLog[state.spend] = state.cash - c
-                        state.spendLog[state.spend - 200] = nil
+                        local drop = state.cash - c
+                        -- FIX: penurunan cash beruntun (animasi) digabung jadi satu pengeluaran
+                        if state.claimed < state.spend and state.spendLog[state.spend]
+                            and now - state.lastDropAt < 0.35 then
+                            state.spendLog[state.spend] = state.spendLog[state.spend] + drop
+                        else
+                            state.spend = state.spend + 1
+                            state.spendLog[state.spend] = drop
+                            state.spendLog[state.spend - 200] = nil
+                        end
+                        state.lastDropAt = now
                     end
                     state.cash = c
                     badCash = 0
@@ -1453,8 +1506,9 @@ genv.FNTD_Cleanup = function()
     if gui then pcall(function() gui:Destroy() end) end
 end
 
-Log("=== SESSION START (script dijalankan) ===", true)
-Log("FNTD Legacy siap. UI diminimize otomatis - tap ikon 'FN' untuk membuka.")
+genv.FNTD_Version = VERSION
+Log("=== SESSION START (script dijalankan) v" .. VERSION .. " ===", true)
+Log("FNTD Legacy v" .. VERSION .. " siap. UI diminimize otomatis - tap ikon 'FN' untuk membuka.")
 if not hasFS then Log("[!] File system tidak tersedia: Save/Load tidak jalan") end
 
 task.spawn(function()
