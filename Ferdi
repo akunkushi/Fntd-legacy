@@ -7,6 +7,9 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.4  - Fix place tidak jalan setelah v1.3: argumen Instance disimpan lewat path & dicari ulang saat play,
+            play mencoba bertahap (semua argumen -> hanya argumen valid -> nama+CFrame saja) dan mencatat
+            mode yang berhasil; log [REC] Place args kini menampilkan nilai tiap argumen, log [SEND] saat play.
     v1.3  - Fix posisi place tidak sesuai record: semua argumen remote place kini direkam
             (termasuk Vector3/Vector2/CFrame) dan dikirim ulang persis; log [REC] Place args
             dan log [POS] menampilkan selisih posisi tower hasil place. (Makro lama perlu direkam ulang)
@@ -19,7 +22,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.3"
+local VERSION = "1.4"
 
 
 ----------------------------------------------------------------
@@ -430,7 +433,28 @@ local function encodeArg(v)
     if tv == "Vector3" then return { _t = "V3", v = { v.X, v.Y, v.Z } }, true end
     if tv == "Vector2" then return { _t = "V2", v = { v.X, v.Y } }, true end
     if tv == "CFrame" then return { _t = "CF", v = { v:GetComponents() } }, true end
-    return { _t = "X", info = tv }, false -- tidak bisa disimpan (mis. Instance)
+    if tv == "Color3" then return { _t = "C3", v = { v.R, v.G, v.B } }, true end
+    if tv == "Instance" then
+        local ok, path = pcall(function() return v:GetFullName() end)
+        local okP, par = pcall(function() return v.Parent end)
+        if ok and okP and par ~= nil then return { _t = "I", path = path }, true end
+        return { _t = "X", info = "Instance(nil-parent)" }, false
+    end
+    return { _t = "X", info = tv }, false -- tidak bisa disimpan
+end
+
+local function describeArg(v)
+    local tv = typeof(v)
+    if tv == "string" then return 'string("' .. v .. '")' end
+    if tv == "number" or tv == "boolean" then return tv .. "(" .. tostring(v) .. ")" end
+    if tv == "Vector3" then return ("Vector3(%.1f, %.1f, %.1f)"):format(v.X, v.Y, v.Z) end
+    if tv == "Vector2" then return ("Vector2(%.1f, %.1f)"):format(v.X, v.Y) end
+    if tv == "CFrame" then local pp = v.Position return ("CFrame(%.1f, %.1f, %.1f)"):format(pp.X, pp.Y, pp.Z) end
+    if tv == "Instance" then
+        local ok, n = pcall(function() return v:GetFullName() end)
+        return "Instance(" .. (ok and n or "?") .. (v.Parent == nil and ", nil-parent" or "") .. ")"
+    end
+    return tv
 end
 
 local function decodeArg(v)
@@ -438,6 +462,14 @@ local function decodeArg(v)
         if v._t == "V3" then return Vector3.new(unpack(v.v)) end
         if v._t == "V2" then return Vector2.new(unpack(v.v)) end
         if v._t == "CF" then return CFrame.new(unpack(v.v)) end
+        if v._t == "C3" then return Color3.new(unpack(v.v)) end
+        if v._t == "I" then
+            local cur = game
+            for part in tostring(v.path):gmatch("[^%.]+") do
+                cur = cur and cur:FindFirstChild(part)
+            end
+            return cur
+        end
         return nil
     end
     return v
@@ -545,7 +577,7 @@ genv.FNTD_Handler = function(remote, args)
         -- FIX: simpan argumen tambahan remote place (selain nama & CFrame) agar playback sama persis
         ev.extra, ev.skipped, ev.argInfo = {}, 0, {}
         local n = args.n or #args
-        for i = 1, n do ev.argInfo[i] = typeof(args[i]) end
+        for i = 1, n do ev.argInfo[i] = describeArg(args[i]) end
         for i = 3, n do
             local enc, okEnc = encodeArg(args[i])
             ev.extra[#ev.extra + 1] = enc
@@ -644,8 +676,24 @@ local function execPlace(st, ctx)
     local ok = #late > 0
     local baseSpend = state.spend
     if not ok then
-        local extra, n = {}, (st.exn or (st.ex and #st.ex) or 0)
-        for i = 1, n do extra[i] = decodeArg(st.ex and st.ex[i]) end
+        -- percobaan bertahap: 0 = semua argumen, 1 = hanya argumen valid, 2 = nama + CFrame saja
+        ctx.try = (ctx.try or 0) + 1
+        local mode = (ctx.try - 1) % 3
+        ctx.mode = mode
+        local extra, n = {}, 0
+        local total = st.exn or (st.ex and #st.ex) or 0
+        if mode ~= 2 then
+            for i = 1, total do
+                local val = decodeArg(st.ex and st.ex[i])
+                if val ~= nil or mode == 0 then
+                    n = n + 1
+                    extra[n] = val
+                end
+            end
+        end
+        local desc = { describeArg(st.name), describeArg(cf) }
+        for i = 1, n do desc[#desc + 1] = describeArg(extra[i]) end
+        Log(("[SEND] Place mode %d: %s"):format(mode, table.concat(desc, ", ")))
         R.Summon:FireServer(st.name, cf, unpack(extra, 1, n))
         ok = pollUntil(2.5, function()
             local n = diffNew(st.name, ctx.baseline, pos)
@@ -657,7 +705,7 @@ local function execPlace(st, ctx)
         claimSpend(baseSpend)
     end
     if not ok then
-        Log(("[!] Place %s: perintah terkirim tapi tower tidak muncul & cash tidak turun (cash=$%s, biaya rekaman=$%s)"):format(st.name, fmtNum(state.cash), fmtNum(st.cost or 0)))
+        Log(("[!] Place %s: perintah terkirim tapi tower tidak muncul & cash tidak turun (mode %s, cash=$%s, biaya rekaman=$%s)"):format(st.name, tostring(ctx.mode), fmtNum(state.cash), fmtNum(st.cost or 0)))
         return false
     end
     S.towers[st.id] = S.towers[st.id] or { name = st.name, pos = pos, insts = {} }
@@ -666,6 +714,7 @@ local function execPlace(st, ctx)
     local later = diffNew(st.name, ctx.baseline, pos)
     for _, o in ipairs(later) do register(st.id, o) end
     claimSpend(baseSpend)
+    if ctx.mode ~= nil then Log(("[PLACE] Berhasil dengan mode %d"):format(ctx.mode)) end
     local first = late[1] or later[1]
     local pv = first and getPivot(first)
     if pv then
