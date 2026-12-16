@@ -997,12 +997,21 @@ local function buildUI(keepOpen)
     }, gui)
     corner(mini, 23)
 
+    -- FIX: pakai Position (bukan AbsolutePosition) dan clamp ke ukuran layar sebenarnya,
+    -- supaya ikon tidak lompat ke atas dan tidak hilang di luar layar saat minimize berulang.
+    local function clampPos(pos, size)
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(800, 400)
+        local x = math.clamp(pos.X.Offset, 0, math.max(0, vp.X - size.X))
+        local y = math.clamp(pos.Y.Offset, 0, math.max(0, vp.Y - size.Y))
+        return UDim2.fromOffset(x, y)
+    end
     local function showMain()
-        main.Position = UDim2.fromOffset(math.clamp(mini.AbsolutePosition.X, 4, 200), math.clamp(mini.AbsolutePosition.Y, 4, 200))
+        main.Position = clampPos(mini.Position, Vector2.new(310, 330))
         main.Visible, mini.Visible = true, false
     end
     local function showMini()
-        mini.Position = UDim2.fromOffset(main.AbsolutePosition.X, main.AbsolutePosition.Y)
+        mini.Position = clampPos(main.Position, Vector2.new(46, 46))
         main.Visible, mini.Visible = false, true
     end
     conns[#conns + 1] = minBtn.Activated:Connect(showMini)
