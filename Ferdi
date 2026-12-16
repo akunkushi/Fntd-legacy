@@ -761,6 +761,9 @@ local function saveSettings()
     end)
 end
 
+-- FIX: cfg.selected bernilai nil di default sehingga tidak ada di tabel cfg.
+-- Loop lama (for k in pairs(cfg)) tidak pernah melewati key "selected",
+-- jadi makro terpilih tidak pernah dimuat ulang saat rejoin.
 local function loadSettings()
     if not hasFS then return end
     pcall(function()
@@ -768,7 +771,9 @@ local function loadSettings()
         local p = CONFIG.Folder .. "/_settings.json"
         if isfile(p) then
             local d = HttpService:JSONDecode(readfile(p))
-            for k in pairs(cfg) do if d[k] ~= nil then cfg[k] = d[k] end end
+            for k, v in pairs(d) do
+                if cfg[k] ~= nil or k == "selected" then cfg[k] = v end
+            end
         end
     end)
 end
@@ -1106,6 +1111,9 @@ local function buildUI(keepOpen)
             b.LayoutOrder = i
             b.Activated:Connect(function()
                 uiSelected = n
+                -- FIX: simpan pilihan makro langsung saat di-tap, supaya tetap ada setelah rejoin
+                cfg.selected = n
+                saveSettings()
                 nameBox.Text = n
                 uiRefreshList()
             end)
@@ -1470,9 +1478,18 @@ task.spawn(function()
     end
     pcall(watchEndRemotes)
 
-    if cfg.autoRejoin and cfg.selected then
-        Log("Auto Play saat rejoin: memuat makro '" .. cfg.selected .. "'")
-        if loadMacro(cfg.selected) then startPlay() end
+    -- FIX: validasi auto play saat rejoin dengan log yang jelas
+    if cfg.autoRejoin then
+        if cfg.selected and cfg.selected ~= "" then
+            Log("Auto Play saat rejoin: memuat makro '" .. cfg.selected .. "'")
+            if loadMacro(cfg.selected) then
+                startPlay()
+            else
+                Log("[!] Auto Play rejoin gagal: makro '" .. cfg.selected .. "' tidak bisa dimuat")
+            end
+        else
+            Log("[!] Auto Play rejoin aktif tapi belum ada makro yang dipilih/disimpan")
+        end
     end
 end)
 
