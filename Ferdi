@@ -7,6 +7,10 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.6  - Fix place ditolak karena posisi map bergeser antar match/server: Record menyimpan anchor peta
+            (Map/Waypoints/dll) di tiap step place; Play menggeser CFrame sesuai selisih posisi anchor.
+            Log baru: [ANCHOR] (kandidat/offset) dan jarak karakter ke target saat place gagal.
+            Opsional: CONFIG.AnchorName untuk menentukan anchor secara manual. (Makro lama perlu direkam ulang)
     v1.5  - Fix place ditolak server walau argumen sama persis: Record kini menangkap remote LAIN yang dikirim
             game sampai 6 detik sebelum place (mis. update posisi/ghost), menyimpannya di step place, lalu
             mengirimnya ulang sebelum place saat Play (mode 0). Log: [REC] Sebelum place / [SEND] pre-remote.
@@ -25,7 +29,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.5"
+local VERSION = "1.6"
 
 
 ----------------------------------------------------------------
@@ -36,6 +40,7 @@ local CONFIG = {
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
     WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Values.Wave.Value end
     TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
+    AnchorName = nil,        -- contoh: "Map" (nama objek di workspace sebagai patokan posisi peta; nil = auto)
     SellSuccessByCash = true,  -- true = Sell juga dianggap sukses jika cash naik (refund). Matikan jika sering salah catat
     EndKeywords = { "play again", "victory", "defeat", "game over", "you win", "you lose", "mission complete", "mission failed" },
     VoteKeywords = { "choose game", "choose night" }, -- teks layar vote map
@@ -324,6 +329,90 @@ local function signature(inst)
     return table.concat(parts, ";")
 end
 
+-- FIX v1.6: anchor peta. Posisi map di dunia bisa berbeda tiap match/server, jadi CFrame
+-- place disimpan bersama posisi anchor dan digeser saat Play sesuai selisih anchor.
+local ANCHOR_NAMES = { "map", "currentmap", "maps", "stage", "arena", "level", "waypoints", "path", "paths", "spawns", "spawn" }
+
+local function instPos(o)
+    if not o then return nil end
+    if o:IsA("Model") then
+        local ok, p = pcall(function() return o:GetPivot().Position end)
+        if ok and typeof(p) == "Vector3" then return p end
+    end
+    local ok, p = pcall(function()
+        local sum, n = Vector3.new(0, 0, 0), 0
+        for _, d in ipairs(o:GetDescendants()) do
+            if d:IsA("BasePart") then
+                sum = sum + d.Position
+                n = n + 1
+                if n >= 60 then break end
+            end
+        end
+        if n > 0 then return sum / n end
+    end)
+    if ok and typeof(p) == "Vector3" then return p end
+    return nil
+end
+
+local function anchorCandidates()
+    local out = {}
+    local tr = CONFIG.TowerContainer
+    for _, c in ipairs(workspace:GetChildren()) do
+        local ln = c.Name:lower()
+        if ln ~= "camera" and ln ~= "terrain" and (c:IsA("Model") or c:IsA("Folder"))
+            and not Players:GetPlayerFromCharacter(c) and not isOurs(c) and c ~= tr
+            and ln ~= "towers" and ln ~= "tower" and ln ~= "units" and ln ~= "enemies" then
+            out[#out + 1] = c
+        end
+    end
+    return out
+end
+
+local function pickAnchor()
+    if CONFIG.AnchorName then
+        local c = workspace:FindFirstChild(CONFIG.AnchorName)
+        if c then return c, instPos(c) end
+    end
+    local cands = anchorCandidates()
+    for _, nm in ipairs(ANCHOR_NAMES) do
+        for _, c in ipairs(cands) do
+            if c.Name:lower() == nm then return c, instPos(c) end
+        end
+    end
+    return nil
+end
+
+local function describeCands()
+    local t = {}
+    for i, c in ipairs(anchorCandidates()) do
+        if i > 10 then break end
+        local p = instPos(c)
+        t[#t + 1] = p and ("%s(%.0f,%.0f,%.0f)"):format(c.Name, p.X, p.Y, p.Z) or c.Name
+    end
+    return table.concat(t, "; ")
+end
+
+local function charPos()
+    local ch = LP.Character
+    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    return hrp and hrp.Position
+end
+
+local function applyAnchor(st, cf)
+    local a = st.anchor
+    if not a then return cf end
+    local inst = workspace:FindFirstChild(a.name)
+    local cur = inst and instPos(inst)
+    if not cur then
+        Log("[ANCHOR] Anchor '" .. tostring(a.name) .. "' tidak ditemukan saat play, CFrame dipakai apa adanya")
+        return cf
+    end
+    local d = cur - Vector3.new(a.p[1], a.p[2], a.p[3])
+    if d.Magnitude < 1 then return cf end
+    Log(("[ANCHOR] Peta bergeser (%.1f, %.1f, %.1f) dari rekaman, CFrame disesuaikan"):format(d.X, d.Y, d.Z))
+    return cf + d
+end
+
 -- Session: pemetaan id tower makro <-> instance di game
 local S
 local function newSession() S = { towers = {}, instToId = {} } end
@@ -530,6 +619,19 @@ local function processEvent(ev)
         }
         Log(("[REC] #%d Place %s (%.1f, %.1f, %.1f) cost $%s"):format(#rec.steps, ev.name, pos.X, pos.Y, pos.Z, fmtNum(cost)))
         Log("[REC] Place args: " .. table.concat(ev.argInfo or {}, ", "))
+        do
+            local a, apos = pickAnchor()
+            if a and apos then
+                rec.steps[#rec.steps].anchor = { name = a.Name, p = { apos.X, apos.Y, apos.Z } }
+                Log(("[ANCHOR] Record: %s (%.1f, %.1f, %.1f)"):format(a.Name, apos.X, apos.Y, apos.Z))
+            else
+                Log("[ANCHOR] Record: anchor peta tidak terdeteksi. Kandidat: " .. describeCands())
+            end
+            local cp = charPos()
+            if cp then
+                Log(("[POS] Karakter di (%.1f, %.1f, %.1f), jarak ke CFrame %.1f"):format(cp.X, cp.Y, cp.Z, (cp - pos).Magnitude))
+            end
+        end
         if ev.skipped and ev.skipped > 0 then
             Log(("[!] %d argumen place tidak bisa disimpan (mis. Instance), posisi bisa tidak sesuai"):format(ev.skipped))
         end
@@ -688,6 +790,7 @@ local function startRecord()
     state.rec = { steps = {} }
     state.recording = true
     Log("[REC] Record dimulai. Place/Upgrade/Sell/Target yang BERHASIL akan dicatat.")
+    Log("[ANCHOR] Record kandidat: " .. describeCands())
     if uiRefresh then uiRefresh() end
 end
 
@@ -723,7 +826,8 @@ end)
 -- PLAY
 ----------------------------------------------------------------
 local function execPlace(st, ctx)
-    local cf = CFrame.new(unpack(st.cf))
+    if not ctx.cf then ctx.cf = applyAnchor(st, CFrame.new(unpack(st.cf))) end
+    local cf = ctx.cf
     local pos = cf.Position
     if not ctx.baseline then ctx.baseline = collectSet(st.name) end
     local late = diffNew(st.name, ctx.baseline, pos)
@@ -773,7 +877,9 @@ local function execPlace(st, ctx)
         claimSpend(baseSpend)
     end
     if not ok then
-        Log(("[!] Place %s: perintah terkirim tapi tower tidak muncul & cash tidak turun (mode %s, cash=$%s, biaya rekaman=$%s)"):format(st.name, tostring(ctx.mode), fmtNum(state.cash), fmtNum(st.cost or 0)))
+        Log(("[!] Place %s: perintah terkirim tapi tower tidak muncul & cash tidak turun (mode %s, cash=$%s, biaya rekaman=$%s, jarak karakter=%s)"):format(
+            st.name, tostring(ctx.mode), fmtNum(state.cash), fmtNum(st.cost or 0),
+            charPos() and ("%.0f"):format((charPos() - pos).Magnitude) or "?"))
         return false
     end
     S.towers[st.id] = S.towers[st.id] or { name = st.name, pos = pos, insts = {} }
@@ -844,6 +950,7 @@ local function runMacro(macro, myMatch)
         return (not ALIVE) or (not state.playing) or state.matchId ~= myMatch
     end
     Log(("[PLAY] Mulai makro '%s' (%d step)"):format(tostring(macro.name), total))
+    Log("[ANCHOR] Play kandidat: " .. describeCands())
 
     for i, st in ipairs(macro.steps) do
         if aborted() then return "abort" end
