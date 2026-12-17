@@ -7,6 +7,13 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.12 - Karakter BERJALAN ke lokasi tower (bukan teleport) sebelum place/upgrade/sell/target: Humanoid:MoveTo,
+            kalau macet otomatis pakai PathfindingService lalu lompat. Batas waktu CONFIG.WalkTimeout (25 dtk).
+            Log: [WALK]. Matikan lewat CONFIG.MoveCharacter = false.
+    v1.11 - Fix place ditolak karena karakter terlalu jauh (record 6 stud vs play 64 stud): Record menyimpan
+            posisi karakter di tiap step; Play memindahkan karakter ke posisi itu (disesuaikan anchor peta)
+            sebelum place/upgrade/sell/target. Makro lama (tanpa posisi karakter): place memindah karakter
+            ke dekat target. Matikan lewat CONFIG.MoveCharacter = false. (Rekam ulang disarankan)
     v1.10 - Fix cash terbaca $0 (macro menunggu terus): nilai cash berupa teks berformat ("1,400", "$1.4K")
             sekarang di-parse jadi angka; kalau sumber cash tetap tidak terbaca, otomatis pindah ke label
             GUI cash dan mencatat nilai mentah + kandidat label di log.
@@ -40,7 +47,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.10"
+local VERSION = "1.12"
 
 
 ----------------------------------------------------------------
@@ -52,6 +59,8 @@ local CONFIG = {
     WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Values.Wave.Value end
     TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
     Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
+    MoveCharacter = true,    -- true = karakter berjalan ke lokasi tower sebelum tiap step (server biasanya cek jarak)
+    WalkTimeout = 25,        -- batas waktu (detik) berjalan ke lokasi per step
     AnchorName = nil,        -- contoh: "Map" (nama objek di workspace sebagai patokan posisi peta; nil = auto)
     SellSuccessByCash = true,  -- true = Sell juga dianggap sukses jika cash naik (refund). Matikan jika sering salah catat
     EndKeywords = { "play again", "victory", "defeat", "game over", "you win", "you lose", "mission complete", "mission failed" },
@@ -444,19 +453,76 @@ local function charPos()
     return hrp and hrp.Position
 end
 
-local function applyAnchor(st, cf)
+local ZERO = Vector3.new(0, 0, 0)
+local function anchorDelta(st)
     local a = st.anchor
-    if not a then return cf end
+    if not a then return ZERO end
     local inst = workspace:FindFirstChild(a.name)
     local cur = inst and instPos(inst)
     if not cur then
-        Log("[ANCHOR] Anchor '" .. tostring(a.name) .. "' tidak ditemukan saat play, CFrame dipakai apa adanya")
-        return cf
+        Log("[ANCHOR] Anchor '" .. tostring(a.name) .. "' tidak ditemukan saat play, posisi dipakai apa adanya")
+        return ZERO
     end
     local d = cur - Vector3.new(a.p[1], a.p[2], a.p[3])
-    if d.Magnitude < 1 then return cf end
-    Log(("[ANCHOR] Peta bergeser (%.1f, %.1f, %.1f) dari rekaman, CFrame disesuaikan"):format(d.X, d.Y, d.Z))
-    return cf + d
+    if d.Magnitude < 1 then return ZERO end
+    Log(("[ANCHOR] Peta bergeser (%.1f, %.1f, %.1f) dari rekaman, posisi disesuaikan"):format(d.X, d.Y, d.Z))
+    return d
+end
+
+local function hdist(a, b)
+    local d = a - b
+    return math.sqrt(d.X * d.X + d.Z * d.Z)
+end
+
+-- ikuti jalur PathfindingService (dipakai kalau jalan lurus macet/terhalang)
+local function followPath(hum, hrp, target, deadline)
+    local PathfindingService = game:GetService("PathfindingService")
+    local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+    local ok = pcall(function() path:ComputeAsync(hrp.Position, target) end)
+    if not ok or path.Status ~= Enum.PathStatus.Success then return false end
+    for _, wp in ipairs(path:GetWaypoints()) do
+        if os.clock() > deadline or not ALIVE or not state.playing then return false end
+        if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+        hum:MoveTo(wp.Position)
+        local t1 = os.clock()
+        while os.clock() - t1 < 2 and hdist(hrp.Position, wp.Position) > 3 do task.wait(0.1) end
+    end
+    return true
+end
+
+-- FIX v1.12: karakter berjalan (bukan teleport) ke target; true kalau sampai
+local function walkTo(target, stopDist, timeout)
+    local ch = LP.Character
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    if not (hum and hrp) or hum.Health <= 0 then return false end
+    local myMatch = state.matchId
+    local t0 = os.clock()
+    local usedPath = false
+    local lastPos, lastMoved = hrp.Position, os.clock()
+    hum:MoveTo(target)
+    while os.clock() - t0 < timeout do
+        if not ALIVE or not state.playing or state.matchId ~= myMatch or hum.Health <= 0 then return false end
+        if hdist(hrp.Position, target) <= stopDist then
+            hum:MoveTo(hrp.Position)
+            return true
+        end
+        if (hrp.Position - lastPos).Magnitude > 1 then
+            lastPos, lastMoved = hrp.Position, os.clock()
+        elseif os.clock() - lastMoved > 1.5 then
+            -- macet: pakai pathfinding sekali, setelah itu coba lompat
+            if not usedPath then
+                usedPath = true
+                followPath(hum, hrp, target, t0 + timeout)
+            else
+                hum.Jump = true
+            end
+            lastPos, lastMoved = hrp.Position, os.clock()
+        end
+        hum:MoveTo(target) -- perintah MoveTo kedaluwarsa sendiri, perbarui terus
+        task.wait(0.1)
+    end
+    return hdist(hrp.Position, target) <= stopDist + 2
 end
 
 -- Session: pemetaan id tower makro <-> instance di game
@@ -770,6 +836,7 @@ genv.FNTD_Handler = function(remote, args)
     local kind = remoteKind[remote]
     if not kind then noteOther(remote, args) return end
     local ev = { kind = kind, wave = state.wave, cash = state.cash, cashBase = state.cash, baseSpend = state.spend }
+    ev.char = charPos()
     if kind == "place" then
         local name, cf = args[1], args[2]
         if type(name) ~= "string" or typeof(cf) ~= "CFrame" then return end
@@ -859,7 +926,16 @@ task.spawn(function()
         local ev = table.remove(state.queue, 1)
         if ev then
             state.busy = true
+            local nBefore = state.rec and #state.rec.steps or 0
             local ok, err = pcall(processEvent, ev)
+            if state.rec and #state.rec.steps > nBefore then
+                local stp = state.rec.steps[#state.rec.steps]
+                if ev.char then stp.char = { ev.char.X, ev.char.Y, ev.char.Z } end
+                if not stp.anchor then
+                    local a, ap = pickAnchor()
+                    if a and ap then stp.anchor = { name = a.Name, p = { ap.X, ap.Y, ap.Z } } end
+                end
+            end
             if not ok then Log("[!] Error record: " .. tostring(err)) end
             state.busy = false
         else
@@ -872,7 +948,7 @@ end)
 -- PLAY
 ----------------------------------------------------------------
 local function execPlace(st, ctx)
-    if not ctx.cf then ctx.cf = applyAnchor(st, CFrame.new(unpack(st.cf))) end
+    if not ctx.cf then ctx.cf = CFrame.new(unpack(st.cf)) + (ctx.delta or anchorDelta(st)) end
     local cf = ctx.cf
     local pos = cf.Position
     if not ctx.baseline then ctx.baseline = collectSet(st.name) end
@@ -987,6 +1063,25 @@ local function execTarget(st, ctx)
     return true
 end
 
+-- FIX v1.11/v1.12: berjalan ke posisi record sebelum step (server biasanya memeriksa jarak karakter)
+local function approach(st, ctx)
+    ctx.delta = ctx.delta or anchorDelta(st)
+    local target
+    if st.char then
+        target = Vector3.new(st.char[1], st.char[2], st.char[3]) + ctx.delta
+    elseif st.t == "place" and st.cf then
+        target = CFrame.new(unpack(st.cf)).Position + ctx.delta + Vector3.new(5, 3, 0)
+    end
+    if not target then return end
+    local cp = charPos()
+    if cp and hdist(cp, target) > 8 then
+        Log(("[WALK] Karakter berjalan ke (%.1f, %.1f, %.1f), jarak %.0f stud"):format(target.X, target.Y, target.Z, hdist(cp, target)))
+        local okW = walkTo(target, 4, CONFIG.WalkTimeout or 25)
+        Log(okW and "[WALK] Sampai" or "[!] [WALK] Belum sampai (timeout/terhalang), step tetap dicoba")
+        task.wait(0.2)
+    end
+end
+
 local EXEC = { place = execPlace, upgrade = execUpgrade, sell = execSell, target = execTarget }
 
 local function runMacro(macro, myMatch)
@@ -1018,6 +1113,7 @@ local function runMacro(macro, myMatch)
         local ctx, attempts = {}, 0
         while not aborted() do
             attempts = attempts + 1
+            if CONFIG.MoveCharacter then pcall(approach, st, ctx) end
             local okRun, res = pcall(EXEC[st.t], st, ctx)
             if okRun and res then
                 Log(("[OK] [%d/%d] %s%s"):format(i, total, label, (st.cost and st.cost > 0) and (" ($" .. fmtNum(st.cost) .. ")") or ""))
