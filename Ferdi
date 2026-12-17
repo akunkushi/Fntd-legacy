@@ -2117,4 +2117,3 @@ end
 conns[#conns + 1] = Players.PlayerRemoving:Connect(function(pl)
     if pl == LP then Log("LocalPlayer keluar dari game", true) end
 end)
-l
