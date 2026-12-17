@@ -7,6 +7,10 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.15 - Endless: makro menunggu sinyal MapReady (dikirim game saat map selesai dimuat) sebelum step pertama,
+            karena place di awal match ditolak server sebelum itu. Log: [EVENT] MapReady terdeteksi,
+            [WAIT] Menunggu sinyal MapReady. Batas tunggu CONFIG.MapReadyTimeout (45 dtk),
+            matikan lewat CONFIG.WaitMapReady = false.
     v1.14 - Diagnosa langkah 'persiapan' place: [SNIFF] kini juga mencatat RemoteFunction (InvokeServer) dan remote
             di luar ReplicatedStorage, dengan penanda [Invoke]/[Fire]. Hook InvokeServer bisa dimatikan lewat
             CONFIG.SniffInvoke = false. Hanya mencatat, tidak mengirim ulang Invoke saat Play.
@@ -54,7 +58,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.14"
+local VERSION = "1.15"
 
 
 ----------------------------------------------------------------
@@ -66,6 +70,8 @@ local CONFIG = {
     WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Values.Wave.Value end
     TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
     Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
+    WaitMapReady = true,     -- true = makro menunggu sinyal MapReady (map selesai dimuat) sebelum mulai
+    MapReadyTimeout = 45,    -- batas tunggu MapReady (detik)
     SniffInvoke = true,      -- true = catat juga panggilan RemoteFunction (InvokeServer) untuk diagnosa; matikan jika game bermasalah
     MoveCharacter = true,    -- true = karakter berjalan ke lokasi tower sebelum tiap step (server biasanya cek jarak)
     WalkTimeout = 25,        -- batas waktu (detik) berjalan ke lokasi per step
@@ -102,7 +108,7 @@ local hasFS = (writefile and readfile and isfile and isfolder and makefolder and
 
 local state = {
     cash = 0, wave = 0,
-    spend = 0, spendLog = {}, claimed = 0, ignoreSpendUntil = 0, lastDropAt = 0,
+    spend = 0, spendLog = {}, claimed = 0, ignoreSpendUntil = 0, lastDropAt = 0, mapReady = false, wave1At = 0,
     matchId = 1,
     recording = false, playing = false, loopRunning = false,
     speedVoted = false,
@@ -281,6 +287,8 @@ end
 
 local function setWave(w)
     if w == state.wave then return end
+    if w >= 1 and state.wave < 1 then state.wave1At = os.clock() end
+    if w <= 0 and state.wave > 0 then state.mapReady = false end
     if w < state.wave and w <= 1 then
         state.wave = w
         newMatch("wave reset")
@@ -811,6 +819,15 @@ local function noteOther(remote, args, method)
     if not ok then return end
     local lp = path:lower()
     local now = os.clock()
+    -- FIX v1.15: sinyal MapReady dari game (map selesai dimuat)
+    if (method == nil or method == "FireServer") and lp:find("mapready", 1, true) and not state.mapReady then
+        state.mapReady = true
+        if state.wave >= 1 and state.wave1At > 0 then
+            Log(("[EVENT] MapReady terdeteksi (%.0f detik setelah Wave 1)"):format(now - state.wave1At))
+        else
+            Log("[EVENT] MapReady terdeteksi (sebelum Wave 1)")
+        end
+    end
     -- ringkasan semua remote yang terlihat (untuk diagnosa [SNIFF])
     local spam = false
     for _, k in ipairs(SEEN_SKIP) do if lp:find(k, 1, true) then spam = true break end end
@@ -1148,6 +1165,22 @@ local function runMacro(macro, myMatch)
     end
     Log(("[PLAY] Mulai makro '%s' (%d step)"):format(tostring(macro.name), total))
     Log("[ANCHOR] Play kandidat: " .. describeCands())
+
+    -- FIX v1.15: tunggu MapReady (hanya di awal match yang kita lihat mulai)
+    if CONFIG.WaitMapReady and not state.mapReady and state.wave <= 1
+        and state.wave1At > 0 and os.clock() - state.wave1At < 60 then
+        local t0, lastWait = os.clock(), 0
+        while not aborted() and not state.mapReady and os.clock() - t0 < (CONFIG.MapReadyTimeout or 45) do
+            if os.clock() - lastWait > 8 then
+                lastWait = os.clock()
+                Log("[WAIT] Menunggu sinyal MapReady (map selesai dimuat)...")
+            end
+            task.wait(0.25)
+        end
+        if not state.mapReady and not aborted() then
+            Log("[!] MapReady tidak terdeteksi, makro tetap dijalankan")
+        end
+    end
 
     for i, st in ipairs(macro.steps) do
         if aborted() then return "abort" end
