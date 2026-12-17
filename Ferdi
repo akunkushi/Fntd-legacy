@@ -7,6 +7,9 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.14 - Diagnosa langkah 'persiapan' place: [SNIFF] kini juga mencatat RemoteFunction (InvokeServer) dan remote
+            di luar ReplicatedStorage, dengan penanda [Invoke]/[Fire]. Hook InvokeServer bisa dimatikan lewat
+            CONFIG.SniffInvoke = false. Hanya mencatat, tidak mengirim ulang Invoke saat Play.
     v1.13 - Karakter kini berjalan sampai DEKAT TARGET (place: <=2.5 stud dari titik place; upgrade/sell/target:
             <=4 stud dari tower), bukan ke posisi berdiri saat record (jarak 7 stud masih ditolak, 6.4 diterima).
             Tidak perlu rekam ulang. Tambahan diagnosa: [SNIFF] mencatat remote lain yang terlihat (sejak skrip
@@ -51,7 +54,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.13"
+local VERSION = "1.14"
 
 
 ----------------------------------------------------------------
@@ -63,6 +66,7 @@ local CONFIG = {
     WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Values.Wave.Value end
     TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
     Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
+    SniffInvoke = true,      -- true = catat juga panggilan RemoteFunction (InvokeServer) untuk diagnosa; matikan jika game bermasalah
     MoveCharacter = true,    -- true = karakter berjalan ke lokasi tower sebelum tiap step (server biasanya cek jarak)
     WalkTimeout = 25,        -- batas waktu (detik) berjalan ke lokasi per step
     AnchorName = nil,        -- contoh: "Map" (nama objek di workspace sebagai patokan posisi peta; nil = auto)
@@ -804,7 +808,7 @@ local PRE_SKIP = { "vote", "speed", "playagain", "ping" }
 local SEEN_SKIP = { "move", "mouse", "camera", "ping", "heartbeat", "cursor", "look" }
 local function noteOther(remote, args, method)
     local ok, path = pcall(function() return remote:GetFullName() end)
-    if not ok or not remote:IsDescendantOf(RS) then return end
+    if not ok then return end
     local lp = path:lower()
     local now = os.clock()
     -- ringkasan semua remote yang terlihat (untuk diagnosa [SNIFF])
@@ -815,8 +819,9 @@ local function noteOther(remote, args, method)
         if not e then e = { n = 0 }; state.seen[path] = e end
         e.n, e.t, e.args, e.m = e.n + 1, now, args, method or "FireServer"
     end
+    if method == "InvokeServer" then return end -- hanya dicatat untuk [SNIFF], tidak dikirim ulang
     for _, k in ipairs(PRE_SKIP) do if lp:find(k, 1, true) then return end end
-    if not state.recording then return end
+    if not (state.recording and remote:IsDescendantOf(RS)) then return end
     local r = state.recent
     for i = #r, 1, -1 do
         if r[i].remote == remote then
@@ -836,11 +841,11 @@ local function dumpSeen()
     for path, e in pairs(state.seen) do list[#list + 1] = { path = path, e = e } end
     table.sort(list, function(x, y) return x.e.t > y.e.t end)
     if #list == 0 then Log("[SNIFF] Tidak ada remote lain yang terlihat") return end
-    for i = 1, math.min(#list, 14) do
+    for i = 1, math.min(#list, 20) do
         local e = list[i].e
         local d = {}
         for k = 1, (e.args and (e.args.n or #e.args) or 0) do d[k] = describeArg(e.args[k]) end
-        Log(("[SNIFF] %s x%d (%s)"):format(list[i].path, e.n, table.concat(d, ", ")))
+        Log(("[SNIFF] %s x%d [%s] (%s)"):format(list[i].path, e.n, e.m == "InvokeServer" and "Invoke" or "Fire", table.concat(d, ", ")))
     end
 end
 
@@ -893,23 +898,32 @@ genv.FNTD_Handler = function(remote, args, method)
 end
 
 local function installHook()
-    if genv.FNTD_HookInstalled then return true end
-    if not (hookmetamethod and getnamecallmethod) then return false end
-    local old
-    local fn = function(self, ...)
-        local m = getnamecallmethod()
-        if m == "FireServer" then
-            local h = genv.FNTD_Handler
-            if h and not checkcaller() then
-                local args = table.pack(...)
-                task.defer(h, self, args)
+    if not (hookmetamethod and getnamecallmethod) then return genv.FNTD_HookInstalled and true or false end
+    local function layer(methods)
+        local old
+        local fn = function(self, ...)
+            local m = getnamecallmethod()
+            if methods[m] then
+                local h = genv.FNTD_Handler
+                if h and not checkcaller() then
+                    local args = table.pack(...)
+                    task.defer(h, self, args, m)
+                end
             end
+            if setnamecallmethod then pcall(setnamecallmethod, m) end
+            return old(self, ...)
         end
-        if setnamecallmethod then pcall(setnamecallmethod, m) end
-        return old(self, ...)
+        old = hookmetamethod(game, "__namecall", newcclosure and newcclosure(fn) or fn)
     end
-    old = hookmetamethod(game, "__namecall", newcclosure and newcclosure(fn) or fn)
-    genv.FNTD_HookInstalled = true
+    if not genv.FNTD_HookInstalled then
+        layer({ FireServer = true })
+        genv.FNTD_HookInstalled = true
+    end
+    -- lapisan terpisah untuk InvokeServer (hanya untuk diagnosa [SNIFF])
+    if CONFIG.SniffInvoke and not genv.FNTD_InvokeHooked then
+        layer({ InvokeServer = true })
+        genv.FNTD_InvokeHooked = true
+    end
     return true
 end
 
@@ -2103,3 +2117,4 @@ end
 conns[#conns + 1] = Players.PlayerRemoving:Connect(function(pl)
     if pl == LP then Log("LocalPlayer keluar dari game", true) end
 end)
+l
