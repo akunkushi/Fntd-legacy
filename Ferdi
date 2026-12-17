@@ -7,6 +7,9 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.10 - Fix cash terbaca $0 (macro menunggu terus): nilai cash berupa teks berformat ("1,400", "$1.4K")
+            sekarang di-parse jadi angka; kalau sumber cash tetap tidak terbaca, otomatis pindah ke label
+            GUI cash dan mencatat nilai mentah + kandidat label di log.
     v1.9  - Koreksi mode Endless: "99" = ID mode tetap, angka 2 = PILIHAN MAP (1/2/...), argumen ketiga tetap 1
             (Endless tidak punya difficulty/night). Tab Vote mode Endless hanya menampilkan pilihan Map.
     v1.8  - Auto Vote mode Endless: tab Vote punya tombol Mode (Normal/Endless). Endless punya setting sendiri
@@ -37,7 +40,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.9"
+local VERSION = "1.10"
 
 
 ----------------------------------------------------------------
@@ -132,6 +135,13 @@ local function parseNum(s)
     return n * mul
 end
 
+-- FIX v1.10: nilai cash bisa berupa teks berformat ("1,400", "$1.4K"), bukan angka murni
+local function toNum(v)
+    if type(v) == "number" then return v end
+    if type(v) == "string" then return parseNum(v) end
+    return nil
+end
+
 local function guiVisible(o)
     local cur = o
     while cur and cur ~= game do
@@ -155,34 +165,53 @@ end
 local CASH_NAMES = { "Cash", "Money", "Coins", "Gold" }
 local WAVE_NAMES = { "Wave", "CurrentWave", "Round" }
 
-local function detectCash()
-    local ls = LP:FindFirstChild("leaderstats")
-    for _, n in ipairs(CASH_NAMES) do
-        local v = ls and ls:FindFirstChild(n)
-        if v and v:IsA("ValueBase") then
-            return function() return tonumber(v.Value) end, "leaderstats." .. n
-        end
-    end
-    for _, n in ipairs(CASH_NAMES) do
-        if LP:GetAttribute(n) ~= nil then
-            return function() return tonumber(LP:GetAttribute(n)) end, "Player attribute " .. n
-        end
-        local v = LP:FindFirstChild(n)
-        if v and v:IsA("ValueBase") then
-            return function() return tonumber(v.Value) end, "Player." .. n
-        end
-    end
+local function detectCashGui()
     local pg = LP:FindFirstChild("PlayerGui")
     if pg then
         for _, o in ipairs(pg:GetDescendants()) do
             if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isOurs(o) then
                 local ln = o.Name:lower()
-                if (ln:find("cash") or ln:find("money")) and parseNum(o.Text) then
+                if (ln:find("cash") or ln:find("money") or ln:find("coin")) and parseNum(o.Text) then
                     return function() return parseNum(o.Text) end, o:GetFullName()
                 end
             end
         end
     end
+end
+
+-- untuk diagnosa: label GUI yang teksnya diawali "$"
+local function describeCashLabels()
+    local out = {}
+    local pg = LP:FindFirstChild("PlayerGui")
+    if pg then
+        for _, o in ipairs(pg:GetDescendants()) do
+            if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isOurs(o) and o.Text:match("^%s*%$") and guiVisible(o) then
+                out[#out + 1] = o:GetFullName() .. "=" .. o.Text
+                if #out >= 6 then break end
+            end
+        end
+    end
+    return table.concat(out, " | ")
+end
+
+local function detectCash()
+    local ls = LP:FindFirstChild("leaderstats")
+    for _, n in ipairs(CASH_NAMES) do
+        local v = ls and ls:FindFirstChild(n)
+        if v and v:IsA("ValueBase") then
+            return function() return toNum(v.Value) end, "leaderstats." .. n, v
+        end
+    end
+    for _, n in ipairs(CASH_NAMES) do
+        if LP:GetAttribute(n) ~= nil then
+            return function() return toNum(LP:GetAttribute(n)) end, "Player attribute " .. n
+        end
+        local v = LP:FindFirstChild(n)
+        if v and v:IsA("ValueBase") then
+            return function() return toNum(v.Value) end, "Player." .. n, v
+        end
+    end
+    return detectCashGui()
 end
 
 local function detectWave()
@@ -1622,7 +1651,7 @@ end
 ----------------------------------------------------------------
 -- LOOP UTAMA: polling cash/wave, auto speed
 ----------------------------------------------------------------
-local getCash, getWave
+local getCash, getWave, cashInst
 task.spawn(function()
     local lastCashDet, lastWaveDet, lastCashWarn, lastWaveWarn, lastUI = 0, 0, 0, 0, 0
     local badCash, badWave = 0, 0
@@ -1634,8 +1663,8 @@ task.spawn(function()
                 if CONFIG.CashGetter then
                     getCash = CONFIG.CashGetter
                 else
-                    local g, src = detectCash()
-                    if g then getCash = g; Log("Cash terdeteksi dari: " .. src)
+                    local g, src, inst = detectCash()
+                    if g then getCash = g; cashInst = inst; Log("Cash terdeteksi dari: " .. src)
                     elseif now - lastCashWarn > 20 then lastCashWarn = now; Log("[!] Cash belum ketemu (isi CONFIG.CashGetter jika perlu)") end
                 end
             end
@@ -1671,6 +1700,19 @@ task.spawn(function()
                     badCash = 0
                 else
                     badCash = badCash + 1
+                    if badCash == 10 and cashInst then
+                        local okR, raw = pcall(function() return cashInst.Value end)
+                        Log(("[!] Cash '%s' tidak terbaca sebagai angka: %s (%s)"):format(cashInst:GetFullName(), tostring(raw), typeof(raw)))
+                    end
+                    if badCash == 40 and not CONFIG.CashGetter then
+                        local g, src = detectCashGui()
+                        if g then
+                            getCash, cashInst, badCash = g, nil, 0
+                            Log("[!] Sumber cash lama tidak terbaca, pindah ke label GUI: " .. src)
+                        else
+                            Log("[!] Cash tidak terbaca. Kandidat label GUI: " .. describeCashLabels())
+                        end
+                    end
                     if badCash > 200 then getCash = nil; badCash = 0 end
                 end
             end
