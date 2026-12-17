@@ -7,6 +7,10 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.13 - Karakter kini berjalan sampai DEKAT TARGET (place: <=2.5 stud dari titik place; upgrade/sell/target:
+            <=4 stud dari tower), bukan ke posisi berdiri saat record (jarak 7 stud masih ditolak, 6.4 diterima).
+            Tidak perlu rekam ulang. Tambahan diagnosa: [SNIFF] mencatat remote lain yang terlihat (sejak skrip
+            jalan) saat Stop REC, jarak karakter di log gagal place memakai 1 desimal.
     v1.12 - Karakter BERJALAN ke lokasi tower (bukan teleport) sebelum place/upgrade/sell/target: Humanoid:MoveTo,
             kalau macet otomatis pakai PathfindingService lalu lompat. Batas waktu CONFIG.WalkTimeout (25 dtk).
             Log: [WALK]. Matikan lewat CONFIG.MoveCharacter = false.
@@ -47,7 +51,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.12"
+local VERSION = "1.13"
 
 
 ----------------------------------------------------------------
@@ -99,7 +103,7 @@ local state = {
     recording = false, playing = false, loopRunning = false,
     speedVoted = false,
     ended = false, endedAt = 0, remoteEnded = false, playAgainTries = 0, lastPlayAgain = 0,
-    loaded = nil, rec = nil, queue = {}, busy = false, recent = {},
+    loaded = nil, rec = nil, queue = {}, busy = false, recent = {}, seen = {},
     progress = "-",
 }
 local cfg = {
@@ -797,12 +801,23 @@ end
 
 -- FIX v1.5: tangkap remote lain (bukan Summon/Upgrade/Sell/Target) yang dikirim game saat Record
 local PRE_SKIP = { "vote", "speed", "playagain", "ping" }
-local function noteOther(remote, args)
+local SEEN_SKIP = { "move", "mouse", "camera", "ping", "heartbeat", "cursor", "look" }
+local function noteOther(remote, args, method)
     local ok, path = pcall(function() return remote:GetFullName() end)
     if not ok or not remote:IsDescendantOf(RS) then return end
     local lp = path:lower()
+    local now = os.clock()
+    -- ringkasan semua remote yang terlihat (untuk diagnosa [SNIFF])
+    local spam = false
+    for _, k in ipairs(SEEN_SKIP) do if lp:find(k, 1, true) then spam = true break end end
+    if not spam then
+        local e = state.seen[path]
+        if not e then e = { n = 0 }; state.seen[path] = e end
+        e.n, e.t, e.args, e.m = e.n + 1, now, args, method or "FireServer"
+    end
     for _, k in ipairs(PRE_SKIP) do if lp:find(k, 1, true) then return end end
-    local now, r = os.clock(), state.recent
+    if not state.recording then return end
+    local r = state.recent
     for i = #r, 1, -1 do
         if r[i].remote == remote then
             if now - r[i].t < 0.25 then
@@ -814,6 +829,19 @@ local function noteOther(remote, args)
     end
     r[#r + 1] = { t = now, remote = remote, path = path, args = args }
     while #r > 40 do table.remove(r, 1) end
+end
+
+local function dumpSeen()
+    local list = {}
+    for path, e in pairs(state.seen) do list[#list + 1] = { path = path, e = e } end
+    table.sort(list, function(x, y) return x.e.t > y.e.t end)
+    if #list == 0 then Log("[SNIFF] Tidak ada remote lain yang terlihat") return end
+    for i = 1, math.min(#list, 14) do
+        local e = list[i].e
+        local d = {}
+        for k = 1, (e.args and (e.args.n or #e.args) or 0) do d[k] = describeArg(e.args[k]) end
+        Log(("[SNIFF] %s x%d (%s)"):format(list[i].path, e.n, table.concat(d, ", ")))
+    end
 end
 
 local function snapshotPre()
@@ -831,10 +859,10 @@ local function snapshotPre()
 end
 
 -- dipanggil dari hook (di-defer, jadi tidak mengganggu FireServer asli)
-genv.FNTD_Handler = function(remote, args)
-    if not state.recording then return end
+genv.FNTD_Handler = function(remote, args, method)
     local kind = remoteKind[remote]
-    if not kind then noteOther(remote, args) return end
+    if not kind or (method and method ~= "FireServer") then noteOther(remote, args, method) return end
+    if not state.recording then return end
     local ev = { kind = kind, wave = state.wave, cash = state.cash, cashBase = state.cash, baseSpend = state.spend }
     ev.char = charPos()
     if kind == "place" then
@@ -917,6 +945,7 @@ local function stopRecord()
         local rec = state.rec
         state.loaded = { name = "(belum disimpan)", steps = rec.steps }
         Log(("[REC] Record selesai: %d step. Simpan di tab Makro."):format(#rec.steps))
+        dumpSeen()
         if uiRefresh then uiRefresh() end
     end)
 end
@@ -1001,7 +1030,7 @@ local function execPlace(st, ctx)
     if not ok then
         Log(("[!] Place %s: perintah terkirim tapi tower tidak muncul & cash tidak turun (mode %s, cash=$%s, biaya rekaman=$%s, jarak karakter=%s)"):format(
             st.name, tostring(ctx.mode), fmtNum(state.cash), fmtNum(st.cost or 0),
-            charPos() and ("%.0f"):format((charPos() - pos).Magnitude) or "?"))
+            charPos() and ("%.1f"):format((charPos() - pos).Magnitude) or "?"))
         return false
     end
     S.towers[st.id] = S.towers[st.id] or { name = st.name, pos = pos, insts = {} }
@@ -1066,18 +1095,31 @@ end
 -- FIX v1.11/v1.12: berjalan ke posisi record sebelum step (server biasanya memeriksa jarak karakter)
 local function approach(st, ctx)
     ctx.delta = ctx.delta or anchorDelta(st)
-    local target
-    if st.char then
-        target = Vector3.new(st.char[1], st.char[2], st.char[3]) + ctx.delta
-    elseif st.t == "place" and st.cf then
-        target = CFrame.new(unpack(st.cf)).Position + ctx.delta + Vector3.new(5, 3, 0)
+    local target, stop
+    if st.t == "place" and st.cf then
+        -- place: berjalan sampai dekat titik place
+        target = (ctx.cf and ctx.cf.Position) or (CFrame.new(unpack(st.cf)).Position + ctx.delta)
+        stop = 2.5
+    else
+        -- upgrade/sell/target: berjalan sampai dekat tower
+        local inst = resolveTower(st.id, st.nilArg)
+        local pv = inst and getPivot(inst)
+        if pv then target, stop = pv, 4 end
+    end
+    if not target and st.char then
+        target, stop = Vector3.new(st.char[1], st.char[2], st.char[3]) + ctx.delta, 4
     end
     if not target then return end
     local cp = charPos()
-    if cp and hdist(cp, target) > 8 then
+    if cp and hdist(cp, target) > stop + 1.5 then
         Log(("[WALK] Karakter berjalan ke (%.1f, %.1f, %.1f), jarak %.0f stud"):format(target.X, target.Y, target.Z, hdist(cp, target)))
-        local okW = walkTo(target, 4, CONFIG.WalkTimeout or 25)
-        Log(okW and "[WALK] Sampai" or "[!] [WALK] Belum sampai (timeout/terhalang), step tetap dicoba")
+        local okW = walkTo(target, stop, CONFIG.WalkTimeout or 25)
+        local cp2 = charPos()
+        if okW then
+            Log(("[WALK] Sampai (jarak ke target %.1f stud)"):format(cp2 and hdist(cp2, target) or -1))
+        else
+            Log("[!] [WALK] Belum sampai (timeout/terhalang), step tetap dicoba")
+        end
         task.wait(0.2)
     end
 end
