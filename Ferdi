@@ -7,6 +7,8 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.16 - Tombol ON/OFF "Jalan ke Tower dulu" di tab Kontrol: OFF = karakter tidak berjalan ke tower sebelum
+            place/upgrade/sell/target. Tersimpan per akun (default ON).
     v1.15 - Endless: makro menunggu sinyal MapReady (dikirim game saat map selesai dimuat) sebelum step pertama,
             karena place di awal match ditolak server sebelum itu. Log: [EVENT] MapReady terdeteksi,
             [WAIT] Menunggu sinyal MapReady. Batas tunggu CONFIG.MapReadyTimeout (45 dtk),
@@ -58,7 +60,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.15"
+local VERSION = "1.16"
 
 
 ----------------------------------------------------------------
@@ -73,7 +75,7 @@ local CONFIG = {
     WaitMapReady = true,     -- true = makro menunggu sinyal MapReady (map selesai dimuat) sebelum mulai
     MapReadyTimeout = 45,    -- batas tunggu MapReady (detik)
     SniffInvoke = true,      -- true = catat juga panggilan RemoteFunction (InvokeServer) untuk diagnosa; matikan jika game bermasalah
-    MoveCharacter = true,    -- true = karakter berjalan ke lokasi tower sebelum tiap step (server biasanya cek jarak)
+    MoveCharacter = true,    -- false = matikan total fitur jalan ke tower (mengabaikan tombol di tab Kontrol)
     WalkTimeout = 25,        -- batas waktu (detik) berjalan ke lokasi per step
     AnchorName = nil,        -- contoh: "Map" (nama objek di workspace sebagai patokan posisi peta; nil = auto)
     SellSuccessByCash = true,  -- true = Sell juga dianggap sukses jika cash naik (refund). Matikan jika sering salah catat
@@ -118,6 +120,7 @@ local state = {
 }
 local cfg = {
     autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
+    walkToTower = true,
     autoVote = false, voteMap = "1", voteNight = 1, voteDiff = 1,
     voteMode = "normal", endlessPick = 2,
 }
@@ -1202,7 +1205,7 @@ local function runMacro(macro, myMatch)
         local ctx, attempts = {}, 0
         while not aborted() do
             attempts = attempts + 1
-            if CONFIG.MoveCharacter then pcall(approach, st, ctx) end
+            if cfg.walkToTower and CONFIG.MoveCharacter ~= false then pcall(approach, st, ctx) end
             local okRun, res = pcall(EXEC[st.t], st, ctx)
             if okRun and res then
                 Log(("[OK] [%d/%d] %s%s"):format(i, total, label, (st.cost and st.cost > 0) and (" ($" .. fmtNum(st.cost) .. ")") or ""))
@@ -1612,10 +1615,11 @@ local function buildUI(keepOpen)
         toggleUpdaters[#toggleUpdaters + 1] = upd
         upd()
     end
-    toggle(94, "Auto Vote Speed (wave 1)", "autoSpeed")
-    toggle(130, "Auto Play Again", "autoPlayAgain")
-    toggle(166, "Auto Play saat Rejoin", "autoRejoin")
-    local hint = label(pk, "Tombol '-' di kanan atas = minimize. Tap ikon FN untuk membuka lagi.", UDim2.fromOffset(2, 206), UDim2.fromOffset(290, 40), 11)
+    toggle(90, "Auto Vote Speed (wave 1)", "autoSpeed")
+    toggle(124, "Auto Play Again", "autoPlayAgain")
+    toggle(158, "Auto Play saat Rejoin", "autoRejoin")
+    toggle(192, "Jalan ke Tower dulu", "walkToTower")
+    local hint = label(pk, "Tombol '-' di kanan atas = minimize. Tap ikon FN untuk membuka lagi.", UDim2.fromOffset(2, 226), UDim2.fromOffset(290, 30), 11)
     hint.TextColor3 = C.dim
 
     conns[#conns + 1] = recBtn.Activated:Connect(function()
