@@ -7,6 +7,10 @@
     - Data disimpan di folder: FNTD_Legacy (makro, setting, log.txt)
 
     CHANGELOG
+    v1.9  - Koreksi mode Endless: "99" = ID mode tetap, angka 2 = PILIHAN MAP (1/2/...), argumen ketiga tetap 1
+            (Endless tidak punya difficulty/night). Tab Vote mode Endless hanya menampilkan pilihan Map.
+    v1.8  - Auto Vote mode Endless: tab Vote punya tombol Mode (Normal/Endless). Endless punya setting sendiri
+            (default Map "99", Night 2, Difficulty 1 -> Vote:FireServer("99", 2, 1)), tersimpan per akun.
     v1.7  - Config per akun: setting (Auto Speed/Play Again/Rejoin, makro terpilih, vote) disimpan di
             _settings_<UserId>.json dan log di log_<UserId>.txt, jadi Delta ori & clone tidak saling menimpa.
             Setting lama (_settings.json) dimigrasi sekali ke akun yang pertama menjalankan v1.7.
@@ -33,7 +37,7 @@
     v1.0  - Versi awal.
 ]]
 
-local VERSION = "1.7"
+local VERSION = "1.9"
 
 
 ----------------------------------------------------------------
@@ -89,6 +93,7 @@ local state = {
 local cfg = {
     autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
     autoVote = false, voteMap = "1", voteNight = 1, voteDiff = 1,
+    voteMode = "normal", endlessPick = 2,
 }
 
 local ourGui, uiAddLog, uiRefresh, uiRefreshList
@@ -1162,13 +1167,22 @@ end
 ----------------------------------------------------------------
 local DIFF_NAMES = { "Easy", "Medium", "Hard", "Impossible", "Nightmare" }
 
+local ENDLESS_ID = "99" -- ID mode Endless di remote Vote
+
 local function sendVote()
     local r = getRemote("Remotes", "Main", "Vote")
     if not r then Log("[!] Remote Vote tidak ditemukan") return end
+    if cfg.voteMode == "endless" then
+        -- Endless: Vote:FireServer("99", <pilihan map>, 1)  (tidak ada difficulty)
+        local pick = math.clamp(math.floor(tonumber(cfg.endlessPick) or 2), 1, 9)
+        r:FireServer(ENDLESS_ID, pick, 1)
+        Log(("[VOTE] Endless | Map %d"):format(pick))
+        return
+    end
     local night = math.clamp(math.floor(tonumber(cfg.voteNight) or 1), 1, 6)
     local diff = math.clamp(math.floor(tonumber(cfg.voteDiff) or 1), 1, 5)
     r:FireServer(tostring(cfg.voteMap or "1"), night, diff)
-    Log(("[VOTE] Map %s | Night %d | %s"):format(tostring(cfg.voteMap), night, DIFF_NAMES[diff]))
+    Log(("[VOTE] Normal | Map %s | Night %d | %s"):format(tostring(cfg.voteMap), night, DIFF_NAMES[diff]))
 end
 
 local guiCache = { endText = nil, vote = false, t = 0 }
@@ -1444,12 +1458,19 @@ local function buildUI(keepOpen)
     -- Page: Vote
     local pv = pages["Vote"]
     local voteInfo
+    local stepUpdaters = {}
+    local function isEndless() return cfg.voteMode == "endless" end
     local function updInfo()
-        if voteInfo then
-            voteInfo.Text = ("Dikirim: Map %s | Night %d | %s"):format(tostring(cfg.voteMap), cfg.voteNight, DIFF_NAMES[cfg.voteDiff])
+        if not voteInfo then return end
+        if isEndless() then
+            voteInfo.Text = ('Dikirim (Endless): "%s", %d, 1'):format(ENDLESS_ID, cfg.endlessPick)
+        else
+            voteInfo.Text = ("Dikirim (Normal): Map %s | Night %d | %s"):format(
+                tostring(cfg.voteMap), cfg.voteNight, DIFF_NAMES[cfg.voteDiff])
         end
     end
-    local vt = btn(pv, "", UDim2.fromOffset(0, 0), UDim2.fromOffset(294, 32), C.panel)
+
+    local vt = btn(pv, "", UDim2.fromOffset(0, 0), UDim2.fromOffset(294, 30), C.panel)
     local function updVT()
         vt.Text = "Auto Vote Map: " .. (cfg.autoVote and "ON" or "OFF")
         vt.BackgroundColor3 = cfg.autoVote and C.green or C.panel
@@ -1462,12 +1483,38 @@ local function buildUI(keepOpen)
     toggleUpdaters[#toggleUpdaters + 1] = updVT
     updVT()
 
-    label(pv, "Map", UDim2.fromOffset(2, 42), UDim2.fromOffset(90, 32), 13)
+    local vm = btn(pv, "", UDim2.fromOffset(0, 34), UDim2.fromOffset(294, 30), C.panel)
+    local function updVM()
+        vm.Text = "Mode Vote: " .. (isEndless() and "Endless" or "Normal") .. "  (tap untuk ganti)"
+        vm.BackgroundColor3 = isEndless() and C.acc or C.panel
+    end
+    toggleUpdaters[#toggleUpdaters + 1] = updVM
+    updVM()
+
+    local normalF = mk("Frame", { Size = UDim2.fromOffset(294, 100), Position = UDim2.fromOffset(0, 68), BackgroundTransparency = 1 }, pv)
+    local endlessF = mk("Frame", { Size = UDim2.fromOffset(294, 100), Position = UDim2.fromOffset(0, 68), BackgroundTransparency = 1 }, pv)
+
+    local function stepper(parent, y, title, get, set, textFn)
+        label(parent, title, UDim2.fromOffset(2, y), UDim2.fromOffset(90, 30), 13)
+        local bm = btn(parent, "-", UDim2.fromOffset(100, y), UDim2.fromOffset(44, 30), C.panel)
+        local val = label(parent, "", UDim2.fromOffset(148, y), UDim2.fromOffset(98, 30), 13)
+        val.TextXAlignment = Enum.TextXAlignment.Center
+        val.Font = Enum.Font.GothamBold
+        local bp = btn(parent, "+", UDim2.fromOffset(250, y), UDim2.fromOffset(44, 30), C.panel)
+        local function upd() val.Text = textFn(get()) end
+        conns[#conns + 1] = bm.Activated:Connect(function() set(get() - 1); upd(); saveSettings(); updInfo() end)
+        conns[#conns + 1] = bp.Activated:Connect(function() set(get() + 1); upd(); saveSettings(); updInfo() end)
+        stepUpdaters[#stepUpdaters + 1] = upd
+        upd()
+    end
+
+    -- Normal: Map (teks), Night, Difficulty
+    label(normalF, "Map", UDim2.fromOffset(2, 0), UDim2.fromOffset(90, 30), 13)
     local mapBox = mk("TextBox", {
-        Size = UDim2.fromOffset(194, 32), Position = UDim2.fromOffset(100, 42), BackgroundColor3 = C.panel,
+        Size = UDim2.fromOffset(194, 30), Position = UDim2.fromOffset(100, 0), BackgroundColor3 = C.panel,
         TextColor3 = C.txt, Text = tostring(cfg.voteMap), Font = Enum.Font.GothamBold, TextSize = 14,
         ClearTextOnFocus = false, BorderSizePixel = 0,
-    }, pv)
+    }, normalF)
     corner(mapBox, 8)
     conns[#conns + 1] = mapBox.FocusLost:Connect(function()
         local v = (mapBox.Text:gsub("%s", ""))
@@ -1475,29 +1522,33 @@ local function buildUI(keepOpen)
         cfg.voteMap = v; mapBox.Text = v
         saveSettings(); updInfo()
     end)
+    stepper(normalF, 34, "Night", function() return cfg.voteNight end,
+        function(v) cfg.voteNight = math.clamp(v, 1, 6) end, function(v) return "Night " .. v end)
+    stepper(normalF, 68, "Difficulty", function() return cfg.voteDiff end,
+        function(v) cfg.voteDiff = math.clamp(v, 1, 5) end, function(v) return DIFF_NAMES[v] end)
 
-    local function stepper(y, title, getText, onMinus, onPlus)
-        label(pv, title, UDim2.fromOffset(2, y), UDim2.fromOffset(90, 32), 13)
-        local bm = btn(pv, "-", UDim2.fromOffset(100, y), UDim2.fromOffset(44, 32), C.panel)
-        local val = label(pv, "", UDim2.fromOffset(148, y), UDim2.fromOffset(98, 32), 13)
-        val.TextXAlignment = Enum.TextXAlignment.Center
-        val.Font = Enum.Font.GothamBold
-        local bp = btn(pv, "+", UDim2.fromOffset(250, y), UDim2.fromOffset(44, 32), C.panel)
-        local function upd() val.Text = getText() end
-        conns[#conns + 1] = bm.Activated:Connect(function() onMinus(); upd(); saveSettings(); updInfo() end)
-        conns[#conns + 1] = bp.Activated:Connect(function() onPlus(); upd(); saveSettings(); updInfo() end)
-        upd()
+    -- Endless: hanya pilihan Map (tanpa difficulty)
+    stepper(endlessF, 0, "Map", function() return cfg.endlessPick end,
+        function(v) cfg.endlessPick = math.clamp(v, 1, 9) end, function(v) return "Map " .. v end)
+    local eh = label(endlessF, "Endless tidak punya difficulty. Dikirim: ID mode 99, pilihan map, 1.", UDim2.fromOffset(2, 38), UDim2.fromOffset(290, 40), 11)
+    eh.TextColor3 = C.dim
+
+    local function showModeUI()
+        normalF.Visible = not isEndless()
+        endlessF.Visible = isEndless()
     end
-    stepper(82, "Night", function() return "Night " .. cfg.voteNight end,
-        function() cfg.voteNight = math.max(1, cfg.voteNight - 1) end,
-        function() cfg.voteNight = math.min(6, cfg.voteNight + 1) end)
-    stepper(122, "Difficulty", function() return DIFF_NAMES[cfg.voteDiff] end,
-        function() cfg.voteDiff = math.max(1, cfg.voteDiff - 1) end,
-        function() cfg.voteDiff = math.min(5, cfg.voteDiff + 1) end)
+    showModeUI()
 
-    local bNow = btn(pv, "Vote Sekarang", UDim2.fromOffset(0, 166), UDim2.fromOffset(294, 34), C.acc)
+    conns[#conns + 1] = vm.Activated:Connect(function()
+        cfg.voteMode = isEndless() and "normal" or "endless"
+        saveSettings()
+        updVM(); showModeUI(); updInfo()
+        Log("Mode Vote = " .. (isEndless() and "Endless" or "Normal"))
+    end)
+
+    local bNow = btn(pv, "Vote Sekarang", UDim2.fromOffset(0, 172), UDim2.fromOffset(294, 32), C.acc)
     conns[#conns + 1] = bNow.Activated:Connect(function() task.spawn(sendVote) end)
-    voteInfo = label(pv, "", UDim2.fromOffset(2, 208), UDim2.fromOffset(290, 40), 12)
+    voteInfo = label(pv, "", UDim2.fromOffset(2, 208), UDim2.fromOffset(290, 44), 12)
     voteInfo.TextColor3 = C.dim
     updInfo()
 
