@@ -1,10 +1,13 @@
+local SRC = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.1"
+local VERSION = "1.19.4"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
     WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Values.Wave.Value end
     TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
+    AutoexecPaths = { "autoexec/FNTD_Legacy.lua" }, -- (opsional) lokasi stub autoexec yang dicoba ditulis; sesuaikan dengan executor Anda, kosongkan { } untuk menonaktifkan
+    ClaimInterval = 120,     -- jeda (detik) antar percobaan auto claim playtime reward
     Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
     WaitMapReady = true,     -- true = makro menunggu sinyal MapReady (map selesai dimuat) sebelum mulai
     MapReadyTimeout = 45,    -- batas tunggu MapReady (detik)
@@ -47,7 +50,7 @@ local state = {
 }
 local cfg = {
  autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
- walkToTower = true, antiAfk = true, autoSell = false, autoSellWave = 151,
+ walkToTower = true, antiAfk = true, autoExec = true, autoClaim = true, autoSell = false, autoSellWave = 151,
  autoVote = false, voteMap = "1", voteNight = 1, voteDiff = 1,
  voteMode = "normal", endlessPick = 2,
 }
@@ -1489,7 +1492,7 @@ local function buildUI(keepOpen)
   if not thisGui.Enabled then thisGui.Enabled = true end
  end)
  main = mk("Frame", {
-  Size = UDim2.fromOffset(310, 330), Position = UDim2.fromOffset(16, 70),
+  Size = UDim2.fromOffset(310, 360), Position = UDim2.fromOffset(16, 70),
   BackgroundColor3 = C.bg, BorderSizePixel = 0, Active = true, Visible = false,
  }, gui)
  corner(main, 12)
@@ -1513,7 +1516,7 @@ local function buildUI(keepOpen)
   return UDim2.fromOffset(x, y)
  end
  local function showMain()
-  main.Position = clampPos(mini.Position, Vector2.new(310, 330))
+  main.Position = clampPos(mini.Position, Vector2.new(310, 360))
   main.Visible, mini.Visible = true, false
  end
  local function showMini()
@@ -1534,7 +1537,7 @@ local function buildUI(keepOpen)
   b.TextSize = 12
   tabBtns[n] = b
   local f = mk("Frame", {
-   Size = UDim2.fromOffset(294, 258), Position = UDim2.fromOffset(8, 68),
+   Size = UDim2.fromOffset(294, 288), Position = UDim2.fromOffset(8, 68),
    BackgroundTransparency = 1, Visible = false,
   }, main)
   pages[n] = f
@@ -1546,7 +1549,7 @@ local function buildUI(keepOpen)
  infoLbl = label(pk, "", UDim2.fromOffset(2, 48), UDim2.fromOffset(290, 40), 12)
  infoLbl.TextColor3 = C.dim
  local function toggle(y, text, key)
-  local b = btn(pk, "", UDim2.fromOffset(0, y), UDim2.fromOffset(294, 28), C.panel)
+  local b = btn(pk, "", UDim2.fromOffset(0, y), UDim2.fromOffset(294, 24), C.panel)
   local function upd()
    b.Text = text .. ": " .. (cfg[key] and "ON" or "OFF")
    b.BackgroundColor3 = cfg[key] and C.green or C.panel
@@ -1560,12 +1563,14 @@ local function buildUI(keepOpen)
   toggleUpdaters[#toggleUpdaters + 1] = upd
   upd()
  end
- toggle(86, "Auto Vote Speed (wave 1)", "autoSpeed")
- toggle(117, "Auto Play Again", "autoPlayAgain")
- toggle(148, "Auto Play saat Rejoin", "autoRejoin")
- toggle(179, "Jalan ke Tower dulu", "walkToTower")
- toggle(210, "Anti AFK", "antiAfk")
- local hint = label(pk, "Tombol '-' = minimize. Tap ikon FN untuk membuka.", UDim2.fromOffset(2, 240), UDim2.fromOffset(290, 16), 11)
+ toggle(84, "Auto Vote Speed (wave 1)", "autoSpeed")
+ toggle(111, "Auto Play Again", "autoPlayAgain")
+ toggle(138, "Auto Play saat Rejoin", "autoRejoin")
+ toggle(165, "Jalan ke Tower dulu", "walkToTower")
+ toggle(192, "Anti AFK", "antiAfk")
+ toggle(219, "Auto Execute", "autoExec")
+ toggle(246, "Auto Claim Playtime Reward", "autoClaim")
+ local hint = label(pk, "Tombol '-' = minimize. Tap ikon FN untuk membuka.", UDim2.fromOffset(2, 272), UDim2.fromOffset(290, 16), 11)
  hint.TextColor3 = C.dim
  conns[#conns + 1] = recBtn.Activated:Connect(function()
   if state.recording then stopRecord() else startRecord() end
@@ -2087,21 +2092,96 @@ task.spawn(function()
   end)
  end
 end)
-local function queueReload()
- if not queue_on_teleport then return end
- local p = CONFIG.Folder .. "/FNTD_Legacy.lua"
- if hasFS and isfile(p) then
-  pcall(queue_on_teleport, 'loadstring(readfile("' .. p .. '"))()')
+local claimNoted = false
+local function claimAllGifts()
+ local ok, r = pcall(function()
+  return RS:WaitForChild("Remotes", 5):WaitForChild("Misc", 5):WaitForChild("FreeGift", 5)
+ end)
+ if not ok or not r then
+  Log("[!] [CLAIM] Remote FreeGift tidak ditemukan", claimNoted)
+  claimNoted = true
+  return
+ end
+ for i = 1, 12 do
+  if not ALIVE or not cfg.autoClaim then return end
+  r:FireServer(i)
+  task.wait(0.4)
+ end
+ Log("[CLAIM] Claim playtime reward 1-12 dikirim", claimNoted)
+ claimNoted = true
+end
+task.spawn(function()
+ task.wait(10)
+ while ALIVE do
+  if cfg.autoClaim then pcall(claimAllGifts) end
+  for _ = 1, (CONFIG.ClaimInterval or 120) do
+   if not ALIVE then return end
+   task.wait(1)
+  end
+ end
+end)
+local SCRIPT_FILE = CONFIG.Folder .. "/FNTD_Legacy.lua"
+local function loaderStr()
+ return ('local ok,d=pcall(function() return game:GetService("HttpService"):JSONDecode(readfile("%s")) end) if ok and type(d)=="table" and d.autoExec==false then return end if not game:IsLoaded() then game.Loaded:Wait() end loadstring(readfile("%s"))()'):format(settingsPath(), SCRIPT_FILE)
+end
+local autoExecNoted = false
+local function applyAutoExec()
+ if not cfg.autoExec or not hasFS then return end
+ pcall(function()
+  local src = genv.FNTD_SRC
+  if type(src) == "string" and #src > 1000 then
+   ensureFolder()
+   if not (isfile(SCRIPT_FILE) and readfile(SCRIPT_FILE) == src) then
+    writefile(SCRIPT_FILE, src)
+    Log("[AUTOEXEC] Salinan skrip disimpan ke " .. SCRIPT_FILE)
+   end
+  end
+ end)
+ if not isfile(SCRIPT_FILE) then
+  if not autoExecNoted then
+   autoExecNoted = true
+   Log("[!] [AUTOEXEC] Salinan skrip tidak ada. Jalankan skrip lewat file yang dibungkus loader, atau simpan sebagai " .. SCRIPT_FILE)
+  end
+  return
+ end
+ if queue_on_teleport then pcall(queue_on_teleport, loaderStr()) end
+ for _, path in ipairs(CONFIG.AutoexecPaths or {}) do
+  pcall(function()
+   local dir = path:match("^(.*)/[^/]+$")
+   if dir and dir ~= "" and dir ~= ".." and not isfolder(dir) then makefolder(dir) end
+   writefile(path, loaderStr())
+  end)
+ end
+ if not autoExecNoted then
+  autoExecNoted = true
+  Log("[AUTOEXEC] Aktif: skrip dimuat ulang setelah teleport/Play Again")
  end
 end
 conns[#conns + 1] = LP.OnTeleport:Connect(function(st)
  Log("Teleport state: " .. tostring(st), true)
- queueReload()
+ applyAutoExec()
 end)
-queueReload()
-if queue_on_teleport and hasFS and not isfile(CONFIG.Folder .. "/FNTD_Legacy.lua") then
- Log("[!] Agar script hidup lagi setelah teleport, simpan script ini sebagai FNTD_Legacy/FNTD_Legacy.lua di folder workspace Delta")
-end
+task.spawn(function()
+ local last
+ while ALIVE do
+  if cfg.autoExec ~= last then
+   local prev = last
+   last = cfg.autoExec
+   if last then
+    pcall(applyAutoExec)
+   elseif prev ~= nil then
+    Log("[AUTOEXEC] OFF: skrip tidak dimuat otomatis setelah teleport/restart")
+   end
+  end
+  task.wait(2)
+ end
+end)
 conns[#conns + 1] = Players.PlayerRemoving:Connect(function(pl)
  if pl == LP then Log("LocalPlayer keluar dari game", true) end
 end)
+]==]
+local g = (getgenv and getgenv()) or _G
+g.FNTD_SRC = SRC
+local f, err = loadstring(SRC)
+if not f then warn("[FNTD Legacy] gagal memuat skrip: " .. tostring(err)) return end
+f()
