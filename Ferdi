@@ -1,6 +1,6 @@
 local SRC = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.4"
+local VERSION = "1.19.5"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -1997,6 +1997,7 @@ uiSelected = cfg.selected
 buildUI()
 genv.FNTD_Cleanup = function()
  ALIVE = false
+ genv.FNTD_Beat = 0
  state.recording, state.playing = false, false
  genv.FNTD_Handler = nil
  for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
@@ -2092,6 +2093,12 @@ task.spawn(function()
   end)
  end
 end)
+task.spawn(function()
+ while ALIVE do
+  genv.FNTD_Beat = tick()
+  task.wait(1)
+ end
+end)
 local claimNoted = false
 local function claimAllGifts()
  local ok, r = pcall(function()
@@ -2122,7 +2129,7 @@ task.spawn(function()
 end)
 local SCRIPT_FILE = CONFIG.Folder .. "/FNTD_Legacy.lua"
 local function loaderStr()
- return ('local ok,d=pcall(function() return game:GetService("HttpService"):JSONDecode(readfile("%s")) end) if ok and type(d)=="table" and d.autoExec==false then return end if not game:IsLoaded() then game.Loaded:Wait() end loadstring(readfile("%s"))()'):format(settingsPath(), SCRIPT_FILE)
+ return ('local g=(getgenv and getgenv()) or _G if g.FNTD_Beat and tick()-g.FNTD_Beat<6 then return end local ok,d=pcall(function() return game:GetService("HttpService"):JSONDecode(readfile("%s")) end) if ok and type(d)=="table" and d.autoExec==false then return end if not game:IsLoaded() then game.Loaded:Wait() end loadstring(readfile("%s"))()'):format(settingsPath(), SCRIPT_FILE)
 end
 local autoExecNoted = false
 local function applyAutoExec()
@@ -2159,6 +2166,7 @@ local function applyAutoExec()
 end
 conns[#conns + 1] = LP.OnTeleport:Connect(function(st)
  Log("Teleport state: " .. tostring(st), true)
+ genv.FNTD_Beat = 0
  applyAutoExec()
 end)
 task.spawn(function()
