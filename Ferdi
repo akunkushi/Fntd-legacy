@@ -1,6 +1,6 @@
 local SRC = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.9"
+local VERSION = "1.19.10"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -54,7 +54,7 @@ local state = {
 }
 local cfg = {
  autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
- walkToTower = true, antiAfk = true, autoExec = true, autoClaim = true, autoEnchant = false, enchantTargets = {}, autoSell = false, autoSellWave = 151,
+ walkToTower = true, antiAfk = true, autoExec = true, autoClaim = true, autoClaimQuest = true, autoEnchant = false, enchantTargets = {}, autoSell = false, autoSellWave = 151,
  autoVote = false, voteMap = "1", voteNight = 1, voteDiff = 1,
  voteMode = "normal", endlessPick = 2,
 }
@@ -1769,8 +1769,9 @@ local function buildUI(keepOpen)
  playBtn = btn(pk, "PLAY", UDim2.fromOffset(151, 0), UDim2.fromOffset(143, 42), C.green)
  infoLbl = label(pk, "", UDim2.fromOffset(2, 48), UDim2.fromOffset(290, 40), 12)
  infoLbl.TextColor3 = C.dim
- local function toggle(y, text, key)
-  local b = btn(pk, "", UDim2.fromOffset(0, y), UDim2.fromOffset(294, 24), C.panel)
+ local function toggle(y, text, key, x, w)
+  local b = btn(pk, "", UDim2.fromOffset(x or 0, y), UDim2.fromOffset(w or 294, 24), C.panel)
+  if w then b.TextSize = 11 end
   local function upd()
    b.Text = text .. ": " .. (cfg[key] and "ON" or "OFF")
    b.BackgroundColor3 = cfg[key] and C.green or C.panel
@@ -1790,7 +1791,8 @@ local function buildUI(keepOpen)
  toggle(165, "Jalan ke Tower dulu", "walkToTower")
  toggle(192, "Anti AFK", "antiAfk")
  toggle(219, "Auto Execute", "autoExec")
- toggle(246, "Auto Claim Playtime Reward", "autoClaim")
+ toggle(246, "Claim Playtime", "autoClaim", 0, 145)
+ toggle(246, "Claim Quest", "autoClaimQuest", 149, 145)
  local hint = label(pk, "Tombol '-' = minimize. Tap ikon FN untuk membuka.", UDim2.fromOffset(2, 272), UDim2.fromOffset(290, 16), 11)
  hint.TextColor3 = C.dim
  conns[#conns + 1] = recBtn.Activated:Connect(function()
@@ -2440,6 +2442,27 @@ task.spawn(function()
   task.wait(1)
  end
 end)
+local questNoted = false
+local function claimAllQuests()
+ local ok, r = pcall(function()
+  return RS:WaitForChild("Remotes", 5):WaitForChild("Quests", 5):WaitForChild("Claim", 5)
+ end)
+ if not ok or not r then
+  Log("[!] [QUEST] Remote Quests.Claim tidak ditemukan", questNoted)
+  questNoted = true
+  return
+ end
+ for i = 1, 5 do
+  if not ALIVE or not cfg.autoClaimQuest then return end
+  task.spawn(function()
+   local okI, res = pcall(function() return r:InvokeServer(i) end)
+   Log(("[QUEST] #%d -> %s"):format(i, okI and tostring(res) or "error"), true)
+  end)
+  task.wait(0.5)
+ end
+ Log("[QUEST] Claim quest reward 1-5 dikirim", questNoted)
+ questNoted = true
+end
 local claimNoted = false
 local function claimAllGifts()
  local ok, r = pcall(function()
@@ -2462,6 +2485,7 @@ task.spawn(function()
  task.wait(10)
  while ALIVE do
   if cfg.autoClaim then pcall(claimAllGifts) end
+  if cfg.autoClaimQuest then pcall(claimAllQuests) end
   for _ = 1, (CONFIG.ClaimInterval or 120) do
    if not ALIVE then return end
    task.wait(1)
