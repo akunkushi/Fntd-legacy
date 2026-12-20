@@ -1,6 +1,6 @@
 local SRC = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.6"
+local VERSION = "1.19.7"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -9,7 +9,7 @@ local CONFIG = {
     AutoexecPaths = { "autoexec/FNTD_Legacy.lua" }, -- (opsional) lokasi stub autoexec yang dicoba ditulis; sesuaikan dengan executor Anda, kosongkan { } untuk menonaktifkan
     EnchantDelay = 1.0,      -- jeda (detik) antar enchant otomatis
     EnchantMaxRolls = 300,   -- batas jumlah enchant per sesi UI (pengaman agar resource tidak habis)
-    EnchantReadRadius = 0.33, -- jarak maksimum (rasio layar) label enchant dari tombol ENCHANT
+    EnchantReadRadius = 0.5,  -- jarak maksimum (rasio layar) label enchant dari tombol ENCHANT
     ClaimInterval = 120,     -- jeda (detik) antar percobaan auto claim playtime reward
     Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
     WaitMapReady = true,     -- true = makro menunggu sinyal MapReady (map selesai dimuat) sebelum mulai
@@ -669,6 +669,7 @@ local function noteOther(remote, args, method)
  local now = os.clock()
  if (method == nil or method == "FireServer") and lp:sub(-12) == "misc.enchant" then
   state.enchantArgs = args
+  state.enchantCaptures = (state.enchantCaptures or 0) + 1
   Log("[ENCHANT] Unit ditangkap dari klik manual")
  end
  if (method == nil or method == "FireServer") and lp:find("mapready", 1, true) and not state.mapReady then
@@ -1413,7 +1414,7 @@ local function votePresent() refreshGuiCache() return guiCache.vote end
 local function endPresentText() refreshGuiCache() return guiCache.endText end
 local ENCH_VARIANTS = { "Damage I", "Damage II", "Damage III", "Range I", "Range II", "Range III", "Speed I", "Speed II", "Speed III", "Boss Killer", "Withered", "Puppets Nightmare", "Shadow" }
 local ROMAN_TIER = { i = "I", ii = "II", iii = "III", ["1"] = "I", ["2"] = "II", ["3"] = "III" }
-local function plainLower(t) return (tostring(t):lower():gsub("%s", "")) end
+local function plainLower(t) return (tostring(t):gsub("<[^>]->", ""):lower():gsub("[^%a]", "")) end
 local function matchEnchant(text)
  local t = tostring(text or ""):gsub("<[^>]->", "")
  t = t:lower():gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
@@ -1429,39 +1430,45 @@ local function matchEnchant(text)
 end
 local ench = { rolls = 0, open = false, last = "-", same = 0, hinted = false }
 local enchUI
-local function findEnchantUI()
- if enchUI and enchUI.btn.Parent and enchUI.title.Parent and guiVisible(enchUI.btn) and guiVisible(enchUI.title) then
-  return enchUI.btn
- end
- enchUI = nil
- local pg = LP:FindFirstChild("PlayerGui")
- if not pg then return nil end
- local btn, title, n = nil, nil, 0
- for _, o in ipairs(pg:GetDescendants()) do
-  n = n + 1
-  if n % 500 == 0 then task.wait() end
-  if (o:IsA("TextButton") or o:IsA("TextLabel")) and #o.Text <= 16 and not isOurs(o) then
-   local pl = plainLower(o.Text)
-   if pl == "enchant" and not btn and guiVisible(o) then btn = o
-   elseif pl == "enchants" and not title and guiVisible(o) then title = o end
-   if btn and title then break end
-  end
- end
- if btn and title then
-  enchUI = { btn = btn, title = title }
-  return btn
- end
- return nil
-end
 local function viewMax()
  local cam = workspace.CurrentCamera
  local vp = cam and cam.ViewportSize or Vector2.new(1000, 500)
  return math.max(vp.X, vp.Y)
 end
+local function findEnchantUI()
+ if enchUI and enchUI.btn.Parent and guiVisible(enchUI.btn) then return enchUI.btn end
+ enchUI = nil
+ local pg = LP:FindFirstChild("PlayerGui")
+ if not pg then return nil end
+ local btn, title, n = nil, nil, 0
+ local names = {}
+ for _, o in ipairs(pg:GetDescendants()) do
+  n = n + 1
+  if n % 500 == 0 then task.wait() end
+  if (o:IsA("TextButton") or o:IsA("TextLabel")) and #o.Text > 0 and #o.Text <= 40 and not isOurs(o) and guiVisible(o) then
+   local pl = plainLower(o.Text)
+   if pl == "enchant" and not btn then btn = o
+   elseif pl == "enchants" and not title then title = o
+   elseif #names < 30 and matchEnchant(o.Text) then names[#names + 1] = o end
+  end
+ end
+ if not btn then return nil end
+ local ok = title ~= nil
+ if not ok then
+  local maxD = (CONFIG.EnchantReadRadius or 0.5) * viewMax()
+  local bpos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+  for _, o in ipairs(names) do
+   if (o.AbsolutePosition + o.AbsoluteSize / 2 - bpos).Magnitude <= maxD then ok = true break end
+  end
+ end
+ if not ok then return nil end
+ enchUI = { btn = btn, title = title or btn }
+ return btn
+end
 local function readEnchant()
  local btn = findEnchantUI()
  if not btn then return nil, nil end
- local maxD = (CONFIG.EnchantReadRadius or 0.33) * viewMax()
+ local maxD = (CONFIG.EnchantReadRadius or 0.5) * viewMax()
  local bpos = btn.AbsolutePosition + btn.AbsoluteSize / 2
  local anc = btn.Parent
  for _ = 1, 8 do
@@ -1483,7 +1490,7 @@ local function readEnchant()
 end
 local function describeEnchantCands(btn)
  local out = {}
- local maxD = (CONFIG.EnchantReadRadius or 0.33) * viewMax()
+ local maxD = (CONFIG.EnchantReadRadius or 0.5) * viewMax()
  local bpos = btn.AbsolutePosition + btn.AbsoluteSize / 2
  local anc = btn.Parent
  for _ = 1, 3 do if anc and anc.Parent and not anc.Parent:IsA("PlayerGui") then anc = anc.Parent end end
@@ -1516,10 +1523,11 @@ local function enchantTick()
    ench.open = false
    state.enchantArgs = nil
    ench.rolls, ench.same, ench.hinted = 0, 0, false
-   if cfg.autoEnchant then Log("[ENCHANT] UI enchant ditutup. Buka lagi dan tekan ENCHANT sekali untuk melanjutkan") end
+   Log("[ENCHANT] UI enchant ditutup" .. (cfg.autoEnchant and ". Buka lagi dan tekan ENCHANT sekali untuk melanjutkan" or ""))
   end
   return
  end
+ if not ench.open then Log("[ENCHANT] UI enchant terbuka") end
  ench.open = true
  if not cfg.autoEnchant then return end
  local targets = 0
@@ -1561,8 +1569,44 @@ local function enchantStatusText()
  local names = {}
  for _, v in ipairs(ENCH_VARIANTS) do if cfg.enchantTargets[v] then names[#names + 1] = v end end
  local tgt = #names == 0 and "(belum dipilih)" or (#names <= 3 and table.concat(names, ", ") or (#names .. " target dipilih"))
- return ("Target: %s\nUI: %s | Unit: %s | Roll: %d\nTerakhir: %s"):format(
-  tgt, ench.open and "terbuka" or "tertutup", state.enchantArgs and "siap" or "belum", ench.rolls, ench.last)
+ return ("Target: %s\nUI: %s | Klik: %d | Unit: %s | Roll: %d\nTerakhir: %s"):format(
+  tgt, ench.open and "terbuka" or "tertutup", state.enchantCaptures or 0, state.enchantArgs and "siap" or "belum", ench.rolls, ench.last)
+end
+local function shortPath(o)
+ local parts, cur = {}, o
+ for _ = 1, 4 do
+  if not cur or cur == game then break end
+  table.insert(parts, 1, cur.Name)
+  cur = cur.Parent
+ end
+ return table.concat(parts, ".")
+end
+local function enchantDiag()
+ Log(("[DIAG] Hook terpasang: %s | klik ENCHANT tertangkap: %d | unit siap: %s"):format(
+  tostring(genv.FNTD_HookInstalled), state.enchantCaptures or 0, tostring(state.enchantArgs ~= nil)))
+ if state.enchantArgs then
+  local d = {}
+  for i = 1, (state.enchantArgs.n or #state.enchantArgs) do d[i] = describeArg(state.enchantArgs[i]) end
+  Log("[DIAG] Argumen Enchant: " .. table.concat(d, ", "))
+ end
+ local r = getRemote("Remotes", "Misc", "Enchant")
+ Log("[DIAG] Remote Enchant: " .. (r and r:GetFullName() or "TIDAK ADA"))
+ local pg = LP:FindFirstChild("PlayerGui")
+ if not pg then return end
+ local found, names, n = {}, {}, 0
+ for _, o in ipairs(pg:GetDescendants()) do
+  n = n + 1
+  if n % 500 == 0 then task.wait() end
+  if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isOurs(o) and #o.Text > 0 and #o.Text <= 40 and guiVisible(o) then
+   if o.Text:lower():find("enchant", 1, true) and #found < 10 then found[#found + 1] = shortPath(o) .. "='" .. o.Text .. "'" end
+   local m = matchEnchant(o.Text)
+   if m and #names < 10 then names[#names + 1] = shortPath(o) .. "='" .. o.Text .. "'->" .. m end
+  end
+ end
+ Log("[DIAG] Label berisi 'enchant': " .. (#found > 0 and table.concat(found, " | ") or "tidak ada"))
+ Log("[DIAG] Label nama enchant: " .. (#names > 0 and table.concat(names, " | ") or "tidak ada"))
+ local cur, btn = readEnchant()
+ Log(("[DIAG] UI terdeteksi: %s | enchant terbaca: %s"):format(tostring(btn ~= nil), tostring(cur)))
 end
 task.spawn(function()
  while ALIVE do
@@ -1913,7 +1957,10 @@ local function buildUI(keepOpen)
 
  local pe = pages["Ench"]
  local enchInfo
- local ae = btn(pe, "", UDim2.fromOffset(0, 0), UDim2.fromOffset(294, 28), C.panel)
+ local ae = btn(pe, "", UDim2.fromOffset(0, 0), UDim2.fromOffset(200, 28), C.panel)
+ local bDiag = btn(pe, "Diagnosa", UDim2.fromOffset(204, 0), UDim2.fromOffset(90, 28), C.acc)
+ bDiag.TextSize = 12
+ conns[#conns + 1] = bDiag.Activated:Connect(function() task.spawn(enchantDiag) end)
  local function updAE()
   ae.Text = "Auto Enchant: " .. (cfg.autoEnchant and "ON" or "OFF")
   ae.BackgroundColor3 = cfg.autoEnchant and C.green or C.panel
