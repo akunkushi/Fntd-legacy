@@ -1,6 +1,6 @@
 local SRC = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.7"
+local VERSION = "1.19.8"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -113,7 +113,7 @@ local function detectCashGui()
   for _, o in ipairs(pg:GetDescendants()) do
    if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isOurs(o) then
     local ln = o.Name:lower()
-    if (ln:find("cash") or ln:find("money") or ln:find("coin")) and parseNum(o.Text) then
+    if (ln:find("cash") or ln:find("money") or ln:find("coin")) and not o:GetFullName():lower():find("boost") and not o.Text:lower():match("^%s*x%d") and parseNum(o.Text) then
      return function() return parseNum(o.Text) end, o:GetFullName()
     end
    end
@@ -1465,6 +1465,14 @@ local function findEnchantUI()
  enchUI = { btn = btn, title = title or btn }
  return btn
 end
+local function inChances(o)
+ local p = o.Parent
+ while p and p ~= game do
+  if p.Name:lower():find("chance") then return true end
+  p = p.Parent
+ end
+ return false
+end
 local function readEnchant()
  local btn = findEnchantUI()
  if not btn then return nil, nil end
@@ -1477,8 +1485,9 @@ local function readEnchant()
   for _, o in ipairs(anc:GetDescendants()) do
    if o ~= btn and (o:IsA("TextLabel") or o:IsA("TextButton")) and guiVisible(o) then
     local m = matchEnchant(o.Text)
-    if m then
+    if m and not inChances(o) then
      local d = (o.AbsolutePosition + o.AbsoluteSize / 2 - bpos).Magnitude
+     if o.Name == "Enchant" then d = d - 1e6 end
      if d <= maxD and (not bd or d < bd) then best, bd = m, d end
     end
    end
@@ -2050,20 +2059,28 @@ local function buildUI(keepOpen)
  main.Visible = keepOpen and true or false
  mini.Visible = not main.Visible
 end
-local getCash, getWave, cashInst
+local getCash, getWave, cashInst, cashSrc
 task.spawn(function()
  local lastCashDet, lastWaveDet, lastCashWarn, lastWaveWarn, lastUI = 0, 0, 0, 0, 0
  local badCash, badWave = 0, 0
  while ALIVE do
   local now = os.clock()
   pcall(function()
+   if getCash and cashSrc and cashSrc:sub(1, 8) == "Players." and not CONFIG.CashGetter and now - lastCashDet > 15 then
+    lastCashDet = now
+    local g2, src2, inst2 = detectCash()
+    if g2 and src2:sub(1, 8) ~= "Players." then
+     getCash, cashInst, cashSrc = g2, inst2, src2
+     Log("Cash pindah ke sumber: " .. src2)
+    end
+   end
    if not getCash and now - lastCashDet > 3 then
     lastCashDet = now
     if CONFIG.CashGetter then
      getCash = CONFIG.CashGetter
     else
      local g, src, inst = detectCash()
-     if g then getCash = g; cashInst = inst; Log("Cash terdeteksi dari: " .. src)
+     if g then getCash = g; cashInst = inst; cashSrc = src; Log("Cash terdeteksi dari: " .. src)
      elseif now - lastCashWarn > 20 then lastCashWarn = now; Log("[!] Cash belum ketemu (isi CONFIG.CashGetter jika perlu)") end
     end
    end
@@ -2104,7 +2121,7 @@ task.spawn(function()
      if badCash == 40 and not CONFIG.CashGetter then
       local g, src = detectCashGui()
       if g then
-       getCash, cashInst, badCash = g, nil, 0
+       getCash, cashInst, badCash, cashSrc = g, nil, 0, src
        Log("[!] Sumber cash lama tidak terbaca, pindah ke label GUI: " .. src)
       else
        Log("[!] Cash tidak terbaca. Kandidat label GUI: " .. describeCashLabels())
@@ -2285,6 +2302,7 @@ Log("FNTD Legacy v" .. VERSION .. " siap. UI diminimize otomatis - tap ikon 'FN'
 Log(("Akun: %s (%d) | setting: %s"):format(LP.Name, LP.UserId, settingsPath()))
 if not hasFS then Log("[!] File system tidak tersedia: Save/Load tidak jalan") end
 task.spawn(function()
+ local hk = installHook()
  R.Summon = getRemote("Remotes", "Towers", "SummonTower")
  R.Upgrade = getRemote("Remotes", "Towers", "Upgrade")
  R.Sell = getRemote("Remotes", "Towers", "Sell")
@@ -2294,13 +2312,14 @@ task.spawn(function()
   if not R[n] then missing[#missing + 1] = n end
  end
  if #missing > 0 then
-  Log("[!] Remote tidak ketemu: " .. table.concat(missing, ", "))
+  hookOK = hk
+  Log("[!] Remote tower tidak ketemu: " .. table.concat(missing, ", ") .. (hk and " (normal di lobi; hook tetap aktif untuk fitur lain)" or ""))
  else
   remoteKind[R.Summon] = "place"
   remoteKind[R.Upgrade] = "upgrade"
   remoteKind[R.Sell] = "sell"
   remoteKind[R.Target] = "target"
-  hookOK = installHook()
+  hookOK = hk
   Log(hookOK and "Remote tower OK, hook record aktif (standby)." or "[!] hookmetamethod tidak ada, Record tidak bisa dipakai")
  end
  pcall(watchEndRemotes)
