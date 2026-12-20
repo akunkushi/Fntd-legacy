@@ -1,6 +1,6 @@
 local SRC = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.8"
+local VERSION = "1.19.9"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -10,6 +10,7 @@ local CONFIG = {
     EnchantDelay = 1.0,      -- jeda (detik) antar enchant otomatis
     EnchantMaxRolls = 300,   -- batas jumlah enchant per sesi UI (pengaman agar resource tidak habis)
     EnchantReadRadius = 0.5,  -- jarak maksimum (rasio layar) label enchant dari tombol ENCHANT
+    PlayAgainClickUI = true, -- true = Auto Play Again klik tombol YES di layar dulu, baru memanggil remote
     ClaimInterval = 120,     -- jeda (detik) antar percobaan auto claim playtime reward
     Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
     WaitMapReady = true,     -- true = makro menunggu sinyal MapReady (map selesai dimuat) sebelum mulai
@@ -19,7 +20,7 @@ local CONFIG = {
     WalkTimeout = 25,        -- batas waktu (detik) berjalan ke lokasi per step
     AnchorName = nil,        -- contoh: "Map" (nama objek di workspace sebagai patokan posisi peta; nil = auto)
     SellSuccessByCash = true,  -- true = Sell juga dianggap sukses jika cash naik (refund). Matikan jika sering salah catat
-    EndKeywords = { "play again", "victory", "defeat", "game over", "you win", "you lose", "mission complete", "mission failed" },
+    EndKeywords = { "play again", "victory", "defeat", "game over", "you win", "you lose", "you lost", "mission complete", "mission failed" },
     VoteKeywords = { "choose game", "choose night" }, -- teks layar vote map
     EndRemoteWords = { "gameend", "matchend", "gameover", "victory", "defeat" },
 }
@@ -2162,6 +2163,77 @@ task.spawn(function()
   task.wait(0.05)
  end
 end)
+local function findPlayAgainYes()
+ local pg = LP:FindFirstChild("PlayerGui")
+ if not pg then return nil end
+ local yes, anchors, n = {}, {}, 0
+ for _, o in ipairs(pg:GetDescendants()) do
+  n = n + 1
+  if n % 500 == 0 then task.wait() end
+  if (o:IsA("TextLabel") or o:IsA("TextButton")) and #o.Text > 0 and #o.Text <= 24 and not isOurs(o) and guiVisible(o) then
+   local pl = plainLower(o.Text)
+   if pl == "yes" then yes[#yes + 1] = o
+   elseif pl == "playagain" then anchors[#anchors + 1] = o end
+  end
+ end
+ for _, y in ipairs(yes) do
+  local anc = y.Parent
+  for _ = 1, 5 do
+   if not anc or anc:IsA("PlayerGui") then break end
+   for _, a in ipairs(anchors) do
+    if a:IsDescendantOf(anc) then return y end
+   end
+   anc = anc.Parent
+  end
+ end
+ return nil
+end
+local function clickGui(o)
+ local target, t = o, o
+ for _ = 1, 4 do
+  if t and t:IsA("GuiButton") then target = t break end
+  t = t and t.Parent
+ end
+ local used = {}
+ for _, sigName in ipairs({ "Activated", "MouseButton1Click" }) do
+  local ok = pcall(function()
+   local sig = target[sigName]
+   if firesignal then
+    firesignal(sig)
+   elseif getconnections then
+    for _, c in ipairs(getconnections(sig)) do c:Fire() end
+   else
+    error("tidak ada API sinyal")
+   end
+  end)
+  if ok then used[#used + 1] = sigName end
+ end
+ if #used > 0 then return "sinyal " .. table.concat(used, "+") end
+ local ok2 = pcall(function()
+  local vim = game:GetService("VirtualInputManager")
+  local pos = target.AbsolutePosition + target.AbsoluteSize / 2
+  local inset = game:GetService("GuiService"):GetGuiInset()
+  vim:SendMouseButtonEvent(pos.X + inset.X, pos.Y + inset.Y, 0, true, game, 1)
+  task.wait(0.05)
+  vim:SendMouseButtonEvent(pos.X + inset.X, pos.Y + inset.Y, 0, false, game, 1)
+ end)
+ if ok2 then return "VirtualInputManager" end
+ return nil
+end
+local function clickPlayAgainYes()
+ local yes = findPlayAgainYes()
+ if not yes then
+  Log("[PLAYAGAIN] Tombol YES tidak ditemukan di layar, lanjut ke remote")
+  return false
+ end
+ local how = clickGui(yes)
+ if how then
+  Log("[PLAYAGAIN] Klik tombol YES (" .. how .. ")")
+  return true
+ end
+ Log("[!] [PLAYAGAIN] Gagal mengklik tombol YES (executor tanpa firesignal/VirtualInputManager)")
+ return false
+end
 task.spawn(function()
  while ALIVE do
   task.wait(1.5)
@@ -2178,10 +2250,14 @@ task.spawn(function()
     if cfg.autoPlayAgain and state.playAgainTries < 5 and now - state.lastPlayAgain > 6 and now - state.endedAt >= 2 then
      state.playAgainTries = state.playAgainTries + 1
      state.lastPlayAgain = now
+     if CONFIG.PlayAgainClickUI ~= false then
+      local okc, clicked = pcall(clickPlayAgainYes)
+      if okc and clicked then task.wait(1) end
+     end
      local r = getRemote("Remotes", "Main", "PlayAgain", "Event")
      if r then
       r:FireServer(true)
-      Log(("Auto Play Again terkirim (%d)"):format(state.playAgainTries))
+      Log(("Auto Play Again terkirim via remote (%d)"):format(state.playAgainTries))
      else
       Log("[!] Remote PlayAgain.Event tidak ditemukan")
      end
