@@ -1,6 +1,6 @@
 local SRC = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.10"
+local VERSION = "1.19.11"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -11,6 +11,8 @@ local CONFIG = {
     EnchantMaxRolls = 300,   -- batas jumlah enchant per sesi UI (pengaman agar resource tidak habis)
     EnchantReadRadius = 0.5,  -- jarak maksimum (rasio layar) label enchant dari tombol ENCHANT
     PlayAgainClickUI = true, -- true = Auto Play Again klik tombol YES di layar dulu, baru memanggil remote
+    PresentVariants = { "ExclusivePack1", "Rare", "Uncommon", "Epic", "Endo" }, -- varian di tombol pilihan Present (tambahkan varian baru di sini)
+    PresentInterval = 3,     -- jeda (detik) antar putaran auto open present
     ClaimInterval = 120,     -- jeda (detik) antar percobaan auto claim playtime reward
     Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
     WaitMapReady = true,     -- true = makro menunggu sinyal MapReady (map selesai dimuat) sebelum mulai
@@ -54,7 +56,7 @@ local state = {
 }
 local cfg = {
  autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
- walkToTower = true, antiAfk = true, autoExec = true, autoClaim = true, autoClaimQuest = true, autoEnchant = false, enchantTargets = {}, autoSell = false, autoSellWave = 151,
+ walkToTower = true, antiAfk = true, autoExec = true, autoClaim = true, autoClaimQuest = true, autoPresent = false, presentVariant = "ExclusivePack1", presentAmount = 8, presentCustom = "", autoEnchant = false, enchantTargets = {}, autoSell = false, autoSellWave = 151,
  autoVote = false, voteMap = "1", voteNight = 1, voteDiff = 1,
  voteMode = "normal", endlessPick = 2,
 }
@@ -1753,7 +1755,7 @@ local function buildUI(keepOpen)
   for k, p in pairs(pages) do p.Visible = (k == n) end
   for k, b in pairs(tabBtns) do b.BackgroundColor3 = (k == n) and C.acc or C.panel end
  end
- for i, n in ipairs({ "Kontrol", "Makro", "Vote", "Sell", "Ench", "Log" }) do
+ for i, n in ipairs({ "Kontrol", "Makro", "Vote", "Misc", "Ench", "Log" }) do
   local b = btn(main, n, UDim2.fromOffset(8 + (i - 1) * 49, 36), UDim2.fromOffset(47, 26), C.panel)
   b.TextSize = 11
   tabBtns[n] = b
@@ -1924,7 +1926,7 @@ local function buildUI(keepOpen)
  voteInfo = label(pv, "", UDim2.fromOffset(2, 208), UDim2.fromOffset(290, 44), 12)
  voteInfo.TextColor3 = C.dim
  updInfo()
- local ps = pages["Sell"]
+ local ps = pages["Misc"]
  local sellInfo
  local function updSellInfo()
   if sellInfo then
@@ -1963,9 +1965,53 @@ local function buildUI(keepOpen)
   state.haltMatch = state.matchId
   task.spawn(sellAllTowers, "manual")
  end)
- sellInfo = label(ps, "", UDim2.fromOffset(2, 114), UDim2.fromOffset(290, 100), 12)
+ sellInfo = label(ps, "", UDim2.fromOffset(2, 114), UDim2.fromOffset(290, 70), 12)
  sellInfo.TextColor3 = C.dim
  updSA()
+
+
+ local pa = btn(ps, "", UDim2.fromOffset(0, 192), UDim2.fromOffset(294, 24), C.panel)
+ local pvb = btn(ps, "", UDim2.fromOffset(0, 219), UDim2.fromOffset(200, 24), C.panel)
+ local pnb = btn(ps, "", UDim2.fromOffset(204, 219), UDim2.fromOffset(90, 24), C.panel)
+ pa.TextSize, pvb.TextSize, pnb.TextSize = 12, 12, 12
+ local pc = mk("TextBox", {
+  Size = UDim2.fromOffset(294, 24), Position = UDim2.fromOffset(0, 246), BackgroundColor3 = C.panel,
+  TextColor3 = C.txt, PlaceholderText = "Varian manual (pisah koma). Kosong = pakai pilihan", PlaceholderColor3 = C.dim,
+  Text = tostring(cfg.presentCustom or ""), Font = Enum.Font.Gotham, TextSize = 11, ClearTextOnFocus = false, BorderSizePixel = 0,
+ }, ps)
+ corner(pc, 8)
+ local function updPres()
+  pa.Text = "Auto Open Present: " .. (cfg.autoPresent and "ON" or "OFF")
+  pa.BackgroundColor3 = cfg.autoPresent and C.green or C.panel
+  pvb.Text = "Varian: " .. tostring(cfg.presentVariant)
+  pnb.Text = "Jumlah: x" .. tostring(cfg.presentAmount)
+ end
+ conns[#conns + 1] = pa.Activated:Connect(function()
+  cfg.autoPresent = not cfg.autoPresent
+  saveSettings(); updPres()
+  Log("Auto Open Present = " .. (cfg.autoPresent and "ON" or "OFF"))
+ end)
+ conns[#conns + 1] = pvb.Activated:Connect(function()
+  local plist = CONFIG.PresentVariants or { "ExclusivePack1" }
+  local idx = 0
+  for i, v in ipairs(plist) do if v == cfg.presentVariant then idx = i end end
+  cfg.presentVariant = plist[idx % #plist + 1]
+  saveSettings(); updPres()
+ end)
+ conns[#conns + 1] = pnb.Activated:Connect(function()
+  local amounts = { 1, 3, 8 }
+  local idx = 0
+  for i, v in ipairs(amounts) do if v == cfg.presentAmount then idx = i end end
+  cfg.presentAmount = amounts[idx % #amounts + 1]
+  saveSettings(); updPres()
+ end)
+ conns[#conns + 1] = pc.FocusLost:Connect(function()
+  cfg.presentCustom = (pc.Text:gsub("^%s+", ""):gsub("%s+$", ""))
+  pc.Text = cfg.presentCustom
+  saveSettings()
+ end)
+ toggleUpdaters[#toggleUpdaters + 1] = updPres
+ updPres()
 
  local pe = pages["Ench"]
  local enchInfo
@@ -2440,6 +2486,41 @@ task.spawn(function()
  while ALIVE do
   genv.FNTD_Beat = tick()
   task.wait(1)
+ end
+end)
+local presentNoted, presentLogs = false, 0
+local function presentList()
+ local list = {}
+ for name in tostring(cfg.presentCustom or ""):gmatch("[^,%s]+") do list[#list + 1] = name end
+ if #list == 0 then list[1] = tostring(cfg.presentVariant) end
+ return list
+end
+local function openPresents()
+ local ok, r = pcall(function()
+  return RS:WaitForChild("Remotes", 5):WaitForChild("Misc", 5):WaitForChild("OpenPresent", 5)
+ end)
+ if not ok or not r then
+  Log("[!] [PRESENT] Remote OpenPresent tidak ditemukan", presentNoted)
+  presentNoted = true
+  return
+ end
+ local amount = tonumber(cfg.presentAmount) or 1
+ if amount ~= 1 and amount ~= 3 and amount ~= 8 then amount = 1 end
+ for _, v in ipairs(presentList()) do
+  if not ALIVE or not cfg.autoPresent then return end
+  r:FireServer(v, amount)
+  presentLogs = presentLogs + 1
+  Log(("[PRESENT] Buka %s x%d"):format(v, amount), presentLogs > 3)
+  task.wait(0.5)
+ end
+end
+task.spawn(function()
+ while ALIVE do
+  for _ = 1, (CONFIG.PresentInterval or 3) do
+   if not ALIVE then return end
+   task.wait(1)
+  end
+  if cfg.autoPresent then pcall(openPresents) end
  end
 end)
 local questNoted = false
