@@ -1,15 +1,16 @@
--- FNTD Legacy v1.19.13 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
+-- FNTD Legacy v1.19.14 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
 local g = (getgenv and getgenv()) or _G
 g.FNTD_P1 = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.13"
+local VERSION = "1.19.14"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
     WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Values.Wave.Value end
     TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
     AutoexecPaths = { "autoexec/FNTD_Legacy.lua" }, -- (opsional) lokasi stub autoexec yang dicoba ditulis; sesuaikan dengan executor Anda, kosongkan { } untuk menonaktifkan
-    EnchantDelay = 1.0,      -- jeda (detik) antar enchant otomatis
+    EnchantDelay = 0.15,     -- jeda (detik) antar enchant otomatis (naikkan kalau server menolak enchant terlalu cepat)
+    EnchantResultTimeout = 1.5, -- batas tunggu (detik) hasil enchant sebelum dianggap tidak berubah
     EnchantMaxRolls = 300,   -- batas jumlah enchant per sesi UI (pengaman agar resource tidak habis)
     EnchantReadRadius = 0.5,  -- jarak maksimum (rasio layar) label enchant dari tombol ENCHANT
     PlayAgainClickUI = true, -- true = Auto Play Again klik tombol YES di layar dulu, baru memanggil remote
@@ -1396,7 +1397,7 @@ local function sendVote()
 end
 local guiCache = { endText = nil, vote = false, t = 0 }
 ]==]
--- FNTD Legacy v1.19.13 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
+-- FNTD Legacy v1.19.14 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
 local g = (getgenv and getgenv()) or _G
 if type(g.FNTD_P1) ~= "string" then warn("[FNTD Legacy] Jalankan BAGIAN 1 dulu, baru BAGIAN 2") return end
 local SRC = g.FNTD_P1 .. [==[
@@ -1500,18 +1501,18 @@ local function readEnchant()
  local anc = btn.Parent
  for _ = 1, 8 do
   if not anc or anc:IsA("PlayerGui") then break end
-  local best, bd
+  local best, bd, bobj
   for _, o in ipairs(anc:GetDescendants()) do
    if o ~= btn and (o:IsA("TextLabel") or o:IsA("TextButton")) and guiVisible(o) then
     local m = matchEnchant(o.Text)
     if m and not inChances(o) then
      local d = (o.AbsolutePosition + o.AbsoluteSize / 2 - bpos).Magnitude
      if o.Name == "Enchant" then d = d - 1e6 end
-     if d <= maxD and (not bd or d < bd) then best, bd = m, d end
+     if d <= maxD and (not bd or d < bd) then best, bd, bobj = m, d, o end
     end
    end
   end
-  if best then return best, btn end
+  if best then return best, btn, bobj end
   anc = anc.Parent
  end
  return nil, btn
@@ -1568,7 +1569,16 @@ local function enchantTick()
   end
   return
  end
- local cur = readEnchant()
+ local cur, lab
+ if ench.label and ench.label.Parent then
+  cur = matchEnchant(ench.label.Text)
+  lab = ench.label
+ end
+ if not cur then
+  local _
+  cur, _, lab = readEnchant()
+ end
+ ench.label = lab
  if not cur then
   enchantStop("tidak bisa membaca enchant saat ini. Kandidat label: " .. describeEnchantCands(btn))
   return
@@ -1582,16 +1592,30 @@ local function enchantTick()
  r:FireServer(unpack(args, 1, args.n or #args))
  ench.rolls = ench.rolls + 1
  local t0, new = os.clock(), nil
+ local function peek()
+  local L = ench.label
+  if L and L.Parent then
+   local m = matchEnchant(L.Text)
+   if m then return m end
+  end
+  local m2, _, l2 = readEnchant()
+  if l2 then ench.label = l2 end
+  return m2
+ end
  repeat
-  task.wait(0.2)
-  new = (readEnchant())
- until (new and new ~= cur) or os.clock() - t0 > 2.5 or not cfg.autoEnchant
+  task.wait(0.05)
+  new = peek()
+ until (new and new ~= cur) or os.clock() - t0 > (CONFIG.EnchantResultTimeout or 1.5) or not cfg.autoEnchant
+ if new and new ~= cur then
+  task.wait(0.12)
+  new = peek() or new
+ end
  if new and new ~= cur then ench.same = 0 else ench.same = ench.same + 1 end
  if new then ench.last = new end
- Log(("[ENCHANT] Roll #%d: %s"):format(ench.rolls, new or cur))
+ Log(("[ENCHANT] Roll #%d: %s"):format(ench.rolls, new or cur), ench.rolls > 10 and ench.rolls % 10 ~= 0)
  if new and cfg.enchantTargets[new] then enchantStop(new, true) return end
  if ench.same >= 6 then enchantStop("hasil tidak berubah 6x berturut-turut (resource habis atau ditolak server?)") return end
- task.wait(CONFIG.EnchantDelay or 1)
+ task.wait(CONFIG.EnchantDelay or 0.15)
 end
 local function enchantStatusText()
  local names = {}
@@ -1639,7 +1663,7 @@ end
 task.spawn(function()
  while ALIVE do
   pcall(enchantTick)
-  task.wait(cfg.autoEnchant and 0.5 or 2)
+  task.wait(cfg.autoEnchant and (ench.open and 0.05 or 0.5) or 2)
  end
 end)
 
