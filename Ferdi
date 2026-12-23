@@ -1,6 +1,8 @@
-local SRC = [==[
+-- FNTD Legacy v1.19.13 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
+local g = (getgenv and getgenv()) or _G
+g.FNTD_P1 = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.11"
+local VERSION = "1.19.13"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -13,6 +15,7 @@ local CONFIG = {
     PlayAgainClickUI = true, -- true = Auto Play Again klik tombol YES di layar dulu, baru memanggil remote
     PresentVariants = { "ExclusivePack1", "Rare", "Uncommon", "Epic", "Endo" }, -- varian di tombol pilihan Present (tambahkan varian baru di sini)
     PresentInterval = 3,     -- jeda (detik) antar putaran auto open present
+    XmasMaxMap = 2,          -- jumlah map Christmas di tombol pilihan (ID map = 799 + nomor map)
     ClaimInterval = 120,     -- jeda (detik) antar percobaan auto claim playtime reward
     Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
     WaitMapReady = true,     -- true = makro menunggu sinyal MapReady (map selesai dimuat) sebelum mulai
@@ -58,7 +61,7 @@ local cfg = {
  autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
  walkToTower = true, antiAfk = true, autoExec = true, autoClaim = true, autoClaimQuest = true, autoPresent = false, presentVariant = "ExclusivePack1", presentAmount = 8, presentCustom = "", autoEnchant = false, enchantTargets = {}, autoSell = false, autoSellWave = 151,
  autoVote = false, voteMap = "1", voteNight = 1, voteDiff = 1,
- voteMode = "normal", endlessPick = 2,
+ voteMode = "normal", endlessPick = 2, xmasMap = 1, xmasA = 1, xmasB = 1,
 }
 local ourGui, uiAddLog, uiRefresh, uiRefreshList
 local logLines = {}
@@ -1378,12 +1381,25 @@ local function sendVote()
   Log(("[VOTE] Endless | Map %d"):format(pick))
   return
  end
+ if cfg.voteMode == "christmas" then
+  local mp = math.clamp(math.floor(tonumber(cfg.xmasMap) or 1), 1, 9)
+  local nt = math.clamp(math.floor(tonumber(cfg.xmasA) or 1), 1, 5)
+  local df = math.clamp(math.floor(tonumber(cfg.xmasB) or 1), 1, 5)
+  r:FireServer(tostring(799 + mp), nt, df)
+  Log(("[VOTE] Christmas | Map %d (ID %d) | Night %d | %s"):format(mp, 799 + mp, nt, DIFF_NAMES[df]))
+  return
+ end
  local night = math.clamp(math.floor(tonumber(cfg.voteNight) or 1), 1, 6)
  local diff = math.clamp(math.floor(tonumber(cfg.voteDiff) or 1), 1, 5)
  r:FireServer(tostring(cfg.voteMap or "1"), night, diff)
  Log(("[VOTE] Normal | Map %s | Night %d | %s"):format(tostring(cfg.voteMap), night, DIFF_NAMES[diff]))
 end
 local guiCache = { endText = nil, vote = false, t = 0 }
+]==]
+-- FNTD Legacy v1.19.13 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
+local g = (getgenv and getgenv()) or _G
+if type(g.FNTD_P1) ~= "string" then warn("[FNTD Legacy] Jalankan BAGIAN 1 dulu, baru BAGIAN 2") return end
+local SRC = g.FNTD_P1 .. [==[
 local function scanGui()
  local pg = LP:FindFirstChild("PlayerGui")
  if not pg then return nil, false end
@@ -1846,10 +1862,14 @@ local function buildUI(keepOpen)
  local voteInfo
  local stepUpdaters = {}
  local function isEndless() return cfg.voteMode == "endless" end
+ local function isXmas() return cfg.voteMode == "christmas" end
+ local function modeName() return isEndless() and "Endless" or (isXmas() and "Christmas" or "Normal") end
  local function updInfo()
   if not voteInfo then return end
   if isEndless() then
    voteInfo.Text = ('Dikirim (Endless): "%s", %d, 1'):format(ENDLESS_ID, cfg.endlessPick)
+  elseif isXmas() then
+   voteInfo.Text = ('Dikirim (Christmas): "%d", Night %d, %s'):format(799 + cfg.xmasMap, cfg.xmasA, DIFF_NAMES[cfg.xmasB])
   else
    voteInfo.Text = ("Dikirim (Normal): Map %s | Night %d | %s"):format(
     tostring(cfg.voteMap), cfg.voteNight, DIFF_NAMES[cfg.voteDiff])
@@ -1869,13 +1889,14 @@ local function buildUI(keepOpen)
  updVT()
  local vm = btn(pv, "", UDim2.fromOffset(0, 34), UDim2.fromOffset(294, 30), C.panel)
  local function updVM()
-  vm.Text = "Mode Vote: " .. (isEndless() and "Endless" or "Normal") .. "  (tap untuk ganti)"
-  vm.BackgroundColor3 = isEndless() and C.acc or C.panel
+  vm.Text = "Mode Vote: " .. modeName() .. "  (tap untuk ganti)"
+  vm.BackgroundColor3 = cfg.voteMode ~= "normal" and C.acc or C.panel
  end
  toggleUpdaters[#toggleUpdaters + 1] = updVM
  updVM()
  local normalF = mk("Frame", { Size = UDim2.fromOffset(294, 100), Position = UDim2.fromOffset(0, 68), BackgroundTransparency = 1 }, pv)
  local endlessF = mk("Frame", { Size = UDim2.fromOffset(294, 100), Position = UDim2.fromOffset(0, 68), BackgroundTransparency = 1 }, pv)
+ local xmasF = mk("Frame", { Size = UDim2.fromOffset(294, 100), Position = UDim2.fromOffset(0, 68), BackgroundTransparency = 1 }, pv)
  local function stepper(parent, y, title, get, set, textFn)
   label(parent, title, UDim2.fromOffset(2, y), UDim2.fromOffset(90, 30), 13)
   local bm = btn(parent, "-", UDim2.fromOffset(100, y), UDim2.fromOffset(44, 30), C.panel)
@@ -1910,16 +1931,23 @@ local function buildUI(keepOpen)
   function(v) cfg.endlessPick = math.clamp(v, 1, 9) end, function(v) return "Map " .. v end)
  local eh = label(endlessF, "Endless tidak punya difficulty. Dikirim: ID mode 99, pilihan map, 1.", UDim2.fromOffset(2, 38), UDim2.fromOffset(290, 40), 11)
  eh.TextColor3 = C.dim
+ stepper(xmasF, 0, "Map", function() return cfg.xmasMap end,
+  function(v) cfg.xmasMap = math.clamp(v, 1, CONFIG.XmasMaxMap or 2) end, function(v) return ("Map %d (%d)"):format(v, 799 + v) end)
+ stepper(xmasF, 34, "Night", function() return cfg.xmasA end,
+  function(v) cfg.xmasA = math.clamp(v, 1, 5) end, function(v) return "Night " .. v end)
+ stepper(xmasF, 68, "Difficulty", function() return cfg.xmasB end,
+  function(v) cfg.xmasB = math.clamp(v, 1, 5) end, function(v) return DIFF_NAMES[v] end)
  local function showModeUI()
-  normalF.Visible = not isEndless()
+  normalF.Visible = cfg.voteMode == "normal"
   endlessF.Visible = isEndless()
+  xmasF.Visible = isXmas()
  end
  showModeUI()
  conns[#conns + 1] = vm.Activated:Connect(function()
-  cfg.voteMode = isEndless() and "normal" or "endless"
+  cfg.voteMode = (cfg.voteMode == "normal" and "endless") or (cfg.voteMode == "endless" and "christmas") or "normal"
   saveSettings()
   updVM(); showModeUI(); updInfo()
-  Log("Mode Vote = " .. (isEndless() and "Endless" or "Normal"))
+  Log("Mode Vote = " .. modeName())
  end)
  local bNow = btn(pv, "Vote Sekarang", UDim2.fromOffset(0, 172), UDim2.fromOffset(294, 32), C.acc)
  conns[#conns + 1] = bNow.Activated:Connect(function() task.spawn(sendVote) end)
@@ -2634,7 +2662,7 @@ conns[#conns + 1] = Players.PlayerRemoving:Connect(function(pl)
  if pl == LP then Log("LocalPlayer keluar dari game", true) end
 end)
 ]==]
-local g = (getgenv and getgenv()) or _G
+g.FNTD_P1 = nil
 g.FNTD_SRC = SRC
 local f, err = loadstring(SRC)
 if not f then warn("[FNTD Legacy] gagal memuat skrip: " .. tostring(err)) return end
