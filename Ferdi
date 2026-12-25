@@ -1,8 +1,8 @@
--- FNTD Legacy v1.19.14 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
+-- FNTD Legacy v1.19.15 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
 local g = (getgenv and getgenv()) or _G
 g.FNTD_P1 = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.14"
+local VERSION = "1.19.15"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -17,6 +17,7 @@ local CONFIG = {
     PresentVariants = { "ExclusivePack1", "Rare", "Uncommon", "Epic", "Endo" }, -- varian di tombol pilihan Present (tambahkan varian baru di sini)
     PresentInterval = 3,     -- jeda (detik) antar putaran auto open present
     XmasMaxMap = 2,          -- jumlah map Christmas di tombol pilihan (ID map = 799 + nomor map)
+    UpgradeSkipAttempts = 4, -- upgrade/sell yang gagal sebanyak ini padahal cash cukup akan dilewati (mis. tower sudah level max)
     ClaimInterval = 120,     -- jeda (detik) antar percobaan auto claim playtime reward
     Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
     WaitMapReady = true,     -- true = makro menunggu sinyal MapReady (map selesai dimuat) sebelum mulai
@@ -922,9 +923,33 @@ local function execPlace(st, ctx)
  end
  return true
 end
+local LEVEL_KEYS = { level = true, lvl = true, upgrade = true, upgradelevel = true, tier = true }
+local MAX_KEYS = { maxlevel = true, maxlvl = true, maxupgrade = true, maxupgrades = true, maxtier = true, max = true }
+local function atMaxLevel(inst)
+ local lv, mx
+ pcall(function()
+  for k, v in pairs(inst:GetAttributes()) do
+   local lk = k:lower()
+   if type(v) == "number" then
+    if LEVEL_KEYS[lk] then lv = v elseif MAX_KEYS[lk] then mx = v end
+   end
+  end
+  for _, c in ipairs(inst:GetChildren()) do
+   if c:IsA("ValueBase") and type(c.Value) == "number" then
+    local lk = c.Name:lower()
+    if LEVEL_KEYS[lk] then lv = lv or c.Value elseif MAX_KEYS[lk] then mx = mx or c.Value end
+   end
+  end
+ end)
+ return lv ~= nil and mx ~= nil and lv >= mx
+end
 local function execUpgrade(st, ctx)
  local inst = resolveTower(st.id, st.nilArg)
  if not inst then Log("[!] Upgrade: tower #" .. st.id .. " belum ketemu, menunggu...") return false end
+ if atMaxLevel(inst) then
+  Log(("[SKIP] Upgrade tower #%d: sudah level max (%s)"):format(st.id, signature(inst)))
+  return true
+ end
  if ctx.baseSig == nil then ctx.baseSig = signature(inst) end
  if ctx.baseSig ~= "" and signature(inst) ~= ctx.baseSig then return true end
  local baseSpend = state.spend
@@ -1039,6 +1064,13 @@ local function runMacro(macro, myMatch)
    if not okRun then Log("[!] Error step: " .. tostring(res)) end
    if attempts % 4 == 1 then
     Log(("[RETRY] Step %d/%d %s belum berhasil, menunggu cash/ulang (percobaan %d)"):format(i, total, label, attempts))
+   end
+   if (st.t == "upgrade" or st.t == "sell") and attempts >= (CONFIG.UpgradeSkipAttempts or 4)
+    and state.cash >= (st.cost or 0) * 1.25 then
+    local ti = S.towers[st.id] and resolveTower(st.id, st.nilArg)
+    Log(("[SKIP] Step %d/%d %s dilewati: gagal %d kali padahal cash cukup (kemungkinan level max atau tower hilang) | %s"):format(
+     i, total, label, attempts, ti and signature(ti) or "tower tidak ditemukan"))
+    break
    end
    task.wait(0.5)
    while not aborted() and state.cash < (st.cost or 0) do task.wait(0.1) end
@@ -1373,6 +1405,11 @@ local function deleteMacro(name)
 end
 local DIFF_NAMES = { "Easy", "Medium", "Hard", "Impossible", "Nightmare" }
 local ENDLESS_ID = "99"
+]==]
+-- FNTD Legacy v1.19.15 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
+local g = (getgenv and getgenv()) or _G
+if type(g.FNTD_P1) ~= "string" then warn("[FNTD Legacy] Jalankan BAGIAN 1 dulu, baru BAGIAN 2") return end
+local SRC = g.FNTD_P1 .. [==[
 local function sendVote()
  local r = getRemote("Remotes", "Main", "Vote")
  if not r then Log("[!] Remote Vote tidak ditemukan") return end
@@ -1396,11 +1433,6 @@ local function sendVote()
  Log(("[VOTE] Normal | Map %s | Night %d | %s"):format(tostring(cfg.voteMap), night, DIFF_NAMES[diff]))
 end
 local guiCache = { endText = nil, vote = false, t = 0 }
-]==]
--- FNTD Legacy v1.19.14 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
-local g = (getgenv and getgenv()) or _G
-if type(g.FNTD_P1) ~= "string" then warn("[FNTD Legacy] Jalankan BAGIAN 1 dulu, baru BAGIAN 2") return end
-local SRC = g.FNTD_P1 .. [==[
 local function scanGui()
  local pg = LP:FindFirstChild("PlayerGui")
  if not pg then return nil, false end
