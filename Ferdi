@@ -17,7 +17,7 @@ local CONFIG = {
     PresentInterval = 3,     -- jeda (detik) antar putaran auto open present
     XmasMaxMap = 2,          -- jumlah map Christmas di tombol pilihan (ID map = 799 + nomor map)
     UpgradeSkipSeconds = 30, -- upgrade/sell baru boleh dilewati kalau sudah gagal terus selama ini (detik)
-    UpgradeSkipAttempts = 4, -- upgrade/sell yang gagal sebanyak ini padahal cash cukup akan dilewati (mis. tower sudah level max)
+    UpgradeSkipAttempts = 4, -- upgrade/sell yang gagal sebanyak ini tanpa notif cash kurang akan dilewati (mis. tower sudah level max)
     ClaimInterval = 120,     -- jeda (detik) antar percobaan auto claim playtime reward
     Users = {},              -- override CONFIG per akun, contoh: Users = { [123456789] = { AnchorName = "Map" }, ["NamaAkun"] = { SellSuccessByCash = false } }
     WaitMapReady = true,     -- true = makro menunggu sinyal MapReady (map selesai dimuat) sebelum mulai
@@ -1122,9 +1122,7 @@ local function runMacro(macro, myMatch)
    else
     ctx.firstFail = ctx.firstFail or { t = os.clock(), cash = state.cash }
     if not ctx.sawNoMoney and (st.t == "upgrade" or st.t == "sell") and attempts >= (CONFIG.UpgradeSkipAttempts or 4)
-     and state.cash >= (st.cost or 0) * 1.25
-     and os.clock() - ctx.firstFail.t >= (CONFIG.UpgradeSkipSeconds or 30)
-     and (st.t == "sell" or state.cash >= ctx.firstFail.cash * 1.5) then
+     and os.clock() - ctx.firstFail.t >= (CONFIG.UpgradeSkipSeconds or 30) then
      local ti = S.towers[st.id] and resolveTower(st.id, st.nilArg)
      Log(("[SKIP] Step %d/%d %s dilewati: gagal %d kali selama %d dtk, cash $%s (awal $%s), biaya rekaman $%s (kemungkinan level max atau tower hilang) | %s"):format(
       i, total, label, attempts, os.clock() - ctx.firstFail.t, fmtNum(state.cash), fmtNum(ctx.firstFail.cash), fmtNum(st.cost or 0), ti and signature(ti) or "tower tidak ditemukan"))
