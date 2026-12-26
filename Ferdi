@@ -1,20 +1,19 @@
--- FNTD Legacy v1.19.17 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
+-- FNTD Legacy v1.19.20 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
 local g = (getgenv and getgenv()) or _G
 g.FNTD_P1 = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.17"
+local VERSION = "1.19.20"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
     WaveGetter = nil,        -- contoh: function() return game.ReplicatedStorage.Values.Wave.Value end
     TowerContainer = nil,    -- contoh: workspace.Towers (opsional, mempercepat scan)
     AutoexecPaths = { "autoexec/FNTD_Legacy.lua" }, -- (opsional) lokasi stub autoexec yang dicoba ditulis; sesuaikan dengan executor Anda, kosongkan { } untuk menonaktifkan
-    EnchantDelay = 0.15,     -- jeda (detik) antar enchant otomatis (naikkan kalau server menolak enchant terlalu cepat)
-    EnchantResultTimeout = 1.5, -- batas tunggu (detik) hasil enchant sebelum dianggap tidak berubah
-    EnchantMaxRolls = 300,   -- batas jumlah enchant per sesi UI (pengaman agar resource tidak habis)
-    EnchantReadRadius = 0.5,  -- jarak maksimum (rasio layar) label enchant dari tombol ENCHANT
     PlayAgainClickUI = true, -- true = Auto Play Again klik tombol YES di layar dulu, baru memanggil remote
     PresentVariants = { "ExclusivePack1", "Rare", "Uncommon", "Epic", "Endo" }, -- varian di tombol pilihan Present (tambahkan varian baru di sini)
+    MarketInterval = 5,      -- jeda (detik) antar putaran auto list marketplace
+    MarketMaxPerCycle = 12,  -- batas pemanggilan List per putaran (jumlah slot marketplace)
+    MarketArg4 = false,      -- argumen ke-4 pada Market.List (sesuai contoh: false)
     PresentInterval = 3,     -- jeda (detik) antar putaran auto open present
     XmasMaxMap = 2,          -- jumlah map Christmas di tombol pilihan (ID map = 799 + nomor map)
     UpgradeSkipSeconds = 30, -- upgrade/sell baru boleh dilewati kalau sudah gagal terus selama ini (detik)
@@ -62,7 +61,7 @@ local state = {
 }
 local cfg = {
  autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
- walkToTower = true, antiAfk = true, autoExec = true, autoClaim = true, autoClaimQuest = true, autoPresent = false, presentVariant = "ExclusivePack1", presentAmount = 8, presentCustom = "", autoEnchant = false, enchantTargets = {}, autoSell = false, autoSellWave = 151,
+ walkToTower = true, antiAfk = true, autoExec = true, autoClaim = true, autoClaimQuest = true, autoMarket = false, marketCat = "Present", marketItem = "Christmas", marketPrice = 10, autoPresent = false, presentVariant = "ExclusivePack1", presentAmount = 8, presentCustom = "", autoSell = false, autoSellWave = 151,
  autoVote = false, voteMap = "1", voteNight = 1, voteDiff = 1,
  voteMode = "normal", endlessPick = 2, xmasMap = 1, xmasA = 1, xmasB = 1,
 }
@@ -676,11 +675,6 @@ local function noteOther(remote, args, method)
  if not ok then return end
  local lp = path:lower()
  local now = os.clock()
- if (method == nil or method == "FireServer") and lp:sub(-12) == "misc.enchant" then
-  state.enchantArgs = args
-  state.enchantCaptures = (state.enchantCaptures or 0) + 1
-  Log("[ENCHANT] Unit ditangkap dari klik manual")
- end
  if (method == nil or method == "FireServer") and lp:find("mapready", 1, true) and not state.mapReady then
   state.mapReady = true
   if state.wave >= 1 and state.wave1At > 0 then
@@ -853,6 +847,31 @@ task.spawn(function()
   end
  end
 end)
+local moneyNotice
+do
+ local noticeLabel
+ local function isMoneyText(o)
+  if not o:IsA("TextLabel") or #o.Text == 0 or #o.Text > 80 then return false end
+  local t = o.Text:lower()
+  return (t:find("more money", 1, true) or t:find("not enough", 1, true) or t:find("need more", 1, true)) and o.TextTransparency < 0.8 and true or false
+ end
+ moneyNotice = function()
+  if noticeLabel and noticeLabel.Parent and isMoneyText(noticeLabel) and guiVisible(noticeLabel) then return true end
+  noticeLabel = nil
+  local pg = LP:FindFirstChild("PlayerGui")
+  if not pg then return false end
+  local n = 0
+  for _, o in ipairs(pg:GetDescendants()) do
+   n = n + 1
+   if n % 600 == 0 then task.wait() end
+   if isMoneyText(o) and not isOurs(o) and guiVisible(o) then
+    noticeLabel = o
+    return true
+   end
+  end
+  return false
+ end
+end
 local function execPlace(st, ctx)
  if not ctx.cf then ctx.cf = CFrame.new(unpack(st.cf)) + (ctx.delta or anchorDelta(st)) end
  local cf = ctx.cf
@@ -894,11 +913,27 @@ local function execPlace(st, ctx)
   for i = 1, n do desc[#desc + 1] = describeArg(extra[i]) end
   Log(("[SEND] Place mode %d: %s"):format(mode, table.concat(desc, ", ")))
   R.Summon:FireServer(st.name, cf, unpack(extra, 1, n))
+  local t0, ci, sched = os.clock(), 1, { 0.25, 0.7, 1.3 }
   ok = pollUntil(2.5, function()
    local n = diffNew(st.name, ctx.baseline, pos)
    if #n > 0 then late = n return true end
+   if sched[ci] and os.clock() - t0 > sched[ci] then
+    ci = ci + 1
+    if moneyNotice() then
+     ctx.moneyHits = (ctx.moneyHits or 0) + 1
+     if ctx.moneyHits <= 12 then
+      ctx.noMoney = true
+      return true
+     end
+    end
+   end
    return false
   end)
+  if ctx.noMoney then
+   ctx.needCash = state.cash
+   ctx.try = ctx.try - 1
+   return false
+  end
   if not ok and claimSpend(baseSpend) then ok = true end
  else
   claimSpend(baseSpend)
@@ -923,22 +958,6 @@ local function execPlace(st, ctx)
    pos.X, pos.Y, pos.Z, pv.X, pv.Y, pv.Z, (pv - pos).Magnitude))
  end
  return true
-end
-local function moneyNotice()
- local pg = LP:FindFirstChild("PlayerGui")
- if not pg then return false end
- local n = 0
- for _, o in ipairs(pg:GetDescendants()) do
-  n = n + 1
-  if n % 600 == 0 then task.wait() end
-  if o:IsA("TextLabel") and #o.Text > 0 and #o.Text <= 80 and not isOurs(o) then
-   local t = o.Text:lower()
-   if (t:find("more money", 1, true) or t:find("not enough", 1, true) or t:find("need more", 1, true)) and guiVisible(o) then
-    return true
-   end
-  end
- end
- return false
 end
 local LEVEL_KEYS = { level = true, lvl = true, upgrade = true, upgradelevel = true, tier = true }
 local MAX_KEYS = { maxlevel = true, maxlvl = true, maxupgrade = true, maxupgrades = true, maxtier = true, max = true }
@@ -971,15 +990,18 @@ local function execUpgrade(st, ctx)
  if ctx.baseSig ~= "" and signature(inst) ~= ctx.baseSig then return true end
  local baseSpend = state.spend
  R.Upgrade:FireServer(inst)
- local t0, checked = os.clock(), false
+ local t0, ci, sched = os.clock(), 1, { 0.25, 0.7, 1.3 }
  local ok = pollUntil(2, function()
   if claimSpend(baseSpend) then return true end
   if ctx.baseSig ~= "" and signature(inst) ~= ctx.baseSig then return true end
-  if not checked and os.clock() - t0 > 0.3 then
-   checked = true
+  if sched[ci] and os.clock() - t0 > sched[ci] then
+   ci = ci + 1
    if moneyNotice() then
-    ctx.noMoney = true
-    return true
+    ctx.moneyHits = (ctx.moneyHits or 0) + 1
+    if ctx.moneyHits <= 12 then
+     ctx.noMoney = true
+     return true
+    end
    end
   end
   return false
@@ -1341,6 +1363,11 @@ local function sellAllTowers(reason)
  state.selling = false
  if uiRefresh then uiRefresh() end
 end
+]==]
+-- FNTD Legacy v1.19.20 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
+local g = (getgenv and getgenv()) or _G
+if type(g.FNTD_P1) ~= "string" then warn("[FNTD Legacy] Jalankan BAGIAN 1 dulu, baru BAGIAN 2") return end
+local SRC = g.FNTD_P1 .. [==[
 task.spawn(function()
  while ALIVE do
   task.wait(1)
@@ -1437,11 +1464,6 @@ local function loadMacro(name)
  if uiRefresh then uiRefresh() end
  return true
 end
-]==]
--- FNTD Legacy v1.19.17 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
-local g = (getgenv and getgenv()) or _G
-if type(g.FNTD_P1) ~= "string" then warn("[FNTD Legacy] Jalankan BAGIAN 1 dulu, baru BAGIAN 2") return end
-local SRC = g.FNTD_P1 .. [==[
 local function deleteMacro(name)
  name = sanitize(name)
  if not hasFS or name == "" or not isfile(pathOf(name)) then Log("[!] Makro tidak ditemukan: " .. name) return end
@@ -1506,241 +1528,7 @@ local function refreshGuiCache()
 end
 local function votePresent() refreshGuiCache() return guiCache.vote end
 local function endPresentText() refreshGuiCache() return guiCache.endText end
-local ENCH_VARIANTS = { "Damage I", "Damage II", "Damage III", "Range I", "Range II", "Range III", "Speed I", "Speed II", "Speed III", "Boss Killer", "Withered", "Puppets Nightmare", "Shadow" }
-local ROMAN_TIER = { i = "I", ii = "II", iii = "III", ["1"] = "I", ["2"] = "II", ["3"] = "III" }
 local function plainLower(t) return (tostring(t):gsub("<[^>]->", ""):lower():gsub("[^%a]", "")) end
-local function matchEnchant(text)
- local t = tostring(text or ""):gsub("<[^>]->", "")
- t = t:lower():gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
- if t == "boss killer" then return "Boss Killer" end
- if t == "withered" then return "Withered" end
- if t == "puppets nightmare" or t == "puppet's nightmare" then return "Puppets Nightmare" end
- if t == "shadow" then return "Shadow" end
- local kind, tier = t:match("^(%a+)%s+([ivx%d]+)")
- if (kind == "damage" or kind == "range" or kind == "speed") and ROMAN_TIER[tier] then
-  return kind:sub(1, 1):upper() .. kind:sub(2) .. " " .. ROMAN_TIER[tier]
- end
- return nil
-end
-local ench = { rolls = 0, open = false, last = "-", same = 0, hinted = false }
-local enchUI
-local function viewMax()
- local cam = workspace.CurrentCamera
- local vp = cam and cam.ViewportSize or Vector2.new(1000, 500)
- return math.max(vp.X, vp.Y)
-end
-local function findEnchantUI()
- if enchUI and enchUI.btn.Parent and guiVisible(enchUI.btn) then return enchUI.btn end
- enchUI = nil
- local pg = LP:FindFirstChild("PlayerGui")
- if not pg then return nil end
- local btn, title, n = nil, nil, 0
- local names = {}
- for _, o in ipairs(pg:GetDescendants()) do
-  n = n + 1
-  if n % 500 == 0 then task.wait() end
-  if (o:IsA("TextButton") or o:IsA("TextLabel")) and #o.Text > 0 and #o.Text <= 40 and not isOurs(o) and guiVisible(o) then
-   local pl = plainLower(o.Text)
-   if pl == "enchant" and not btn then btn = o
-   elseif pl == "enchants" and not title then title = o
-   elseif #names < 30 and matchEnchant(o.Text) then names[#names + 1] = o end
-  end
- end
- if not btn then return nil end
- local ok = title ~= nil
- if not ok then
-  local maxD = (CONFIG.EnchantReadRadius or 0.5) * viewMax()
-  local bpos = btn.AbsolutePosition + btn.AbsoluteSize / 2
-  for _, o in ipairs(names) do
-   if (o.AbsolutePosition + o.AbsoluteSize / 2 - bpos).Magnitude <= maxD then ok = true break end
-  end
- end
- if not ok then return nil end
- enchUI = { btn = btn, title = title or btn }
- return btn
-end
-local function inChances(o)
- local p = o.Parent
- while p and p ~= game do
-  if p.Name:lower():find("chance") then return true end
-  p = p.Parent
- end
- return false
-end
-local function readEnchant()
- local btn = findEnchantUI()
- if not btn then return nil, nil end
- local maxD = (CONFIG.EnchantReadRadius or 0.5) * viewMax()
- local bpos = btn.AbsolutePosition + btn.AbsoluteSize / 2
- local anc = btn.Parent
- for _ = 1, 8 do
-  if not anc or anc:IsA("PlayerGui") then break end
-  local best, bd, bobj
-  for _, o in ipairs(anc:GetDescendants()) do
-   if o ~= btn and (o:IsA("TextLabel") or o:IsA("TextButton")) and guiVisible(o) then
-    local m = matchEnchant(o.Text)
-    if m and not inChances(o) then
-     local d = (o.AbsolutePosition + o.AbsoluteSize / 2 - bpos).Magnitude
-     if o.Name == "Enchant" then d = d - 1e6 end
-     if d <= maxD and (not bd or d < bd) then best, bd, bobj = m, d, o end
-    end
-   end
-  end
-  if best then return best, btn, bobj end
-  anc = anc.Parent
- end
- return nil, btn
-end
-local function describeEnchantCands(btn)
- local out = {}
- local maxD = (CONFIG.EnchantReadRadius or 0.5) * viewMax()
- local bpos = btn.AbsolutePosition + btn.AbsoluteSize / 2
- local anc = btn.Parent
- for _ = 1, 3 do if anc and anc.Parent and not anc.Parent:IsA("PlayerGui") then anc = anc.Parent end end
- if anc then
-  for _, o in ipairs(anc:GetDescendants()) do
-   if (o:IsA("TextLabel") or o:IsA("TextButton")) and #o.Text > 0 and #o.Text <= 24 and guiVisible(o)
-    and (o.AbsolutePosition + o.AbsoluteSize / 2 - bpos).Magnitude <= maxD then
-    out[#out + 1] = o.Name .. "=" .. o.Text
-    if #out >= 10 then break end
-   end
-  end
- end
- return table.concat(out, " | ")
-end
-local function enchantStop(reason, success)
- cfg.autoEnchant = false
- saveSettings()
- Log("[ENCHANT] " .. (success and "SELESAI: " or "Berhenti: ") .. reason)
- if success then
-  pcall(function()
-   game:GetService("StarterGui"):SetCore("SendNotification", { Title = "FNTD Legacy", Text = "Enchant didapat: " .. reason, Duration = 8 })
-  end)
- end
- if uiRefresh then uiRefresh() end
-end
-local function enchantTick()
- local btn = findEnchantUI()
- if not btn then
-  if ench.open then
-   ench.open = false
-   state.enchantArgs = nil
-   ench.rolls, ench.same, ench.hinted = 0, 0, false
-   Log("[ENCHANT] UI enchant ditutup" .. (cfg.autoEnchant and ". Buka lagi dan tekan ENCHANT sekali untuk melanjutkan" or ""))
-  end
-  return
- end
- if not ench.open then Log("[ENCHANT] UI enchant terbuka") end
- ench.open = true
- if not cfg.autoEnchant then return end
- local targets = 0
- for _ in pairs(cfg.enchantTargets) do targets = targets + 1 end
- if targets == 0 then enchantStop("belum ada target enchant yang dipilih") return end
- if not state.enchantArgs then
-  if not ench.hinted then
-   ench.hinted = true
-   Log("[ENCHANT] UI enchant terdeteksi. Tekan tombol ENCHANT sekali secara manual agar skrip mengenali unitnya")
-  end
-  return
- end
- local cur, lab
- if ench.label and ench.label.Parent then
-  cur = matchEnchant(ench.label.Text)
-  lab = ench.label
- end
- if not cur then
-  local _
-  cur, _, lab = readEnchant()
- end
- ench.label = lab
- if not cur then
-  enchantStop("tidak bisa membaca enchant saat ini. Kandidat label: " .. describeEnchantCands(btn))
-  return
- end
- ench.last = cur
- if cfg.enchantTargets[cur] then enchantStop(cur, true) return end
- if ench.rolls >= (CONFIG.EnchantMaxRolls or 300) then enchantStop("batas " .. ench.rolls .. " enchant tercapai") return end
- local r = getRemote("Remotes", "Misc", "Enchant")
- if not r then enchantStop("remote Enchant tidak ditemukan") return end
- local args = state.enchantArgs
- r:FireServer(unpack(args, 1, args.n or #args))
- ench.rolls = ench.rolls + 1
- local t0, new = os.clock(), nil
- local function peek()
-  local L = ench.label
-  if L and L.Parent then
-   local m = matchEnchant(L.Text)
-   if m then return m end
-  end
-  local m2, _, l2 = readEnchant()
-  if l2 then ench.label = l2 end
-  return m2
- end
- repeat
-  task.wait(0.05)
-  new = peek()
- until (new and new ~= cur) or os.clock() - t0 > (CONFIG.EnchantResultTimeout or 1.5) or not cfg.autoEnchant
- if new and new ~= cur then
-  task.wait(0.12)
-  new = peek() or new
- end
- if new and new ~= cur then ench.same = 0 else ench.same = ench.same + 1 end
- if new then ench.last = new end
- Log(("[ENCHANT] Roll #%d: %s"):format(ench.rolls, new or cur), ench.rolls > 10 and ench.rolls % 10 ~= 0)
- if new and cfg.enchantTargets[new] then enchantStop(new, true) return end
- if ench.same >= 6 then enchantStop("hasil tidak berubah 6x berturut-turut (resource habis atau ditolak server?)") return end
- task.wait(CONFIG.EnchantDelay or 0.15)
-end
-local function enchantStatusText()
- local names = {}
- for _, v in ipairs(ENCH_VARIANTS) do if cfg.enchantTargets[v] then names[#names + 1] = v end end
- local tgt = #names == 0 and "(belum dipilih)" or (#names <= 3 and table.concat(names, ", ") or (#names .. " target dipilih"))
- return ("Target: %s\nUI: %s | Klik: %d | Unit: %s | Roll: %d\nTerakhir: %s"):format(
-  tgt, ench.open and "terbuka" or "tertutup", state.enchantCaptures or 0, state.enchantArgs and "siap" or "belum", ench.rolls, ench.last)
-end
-local function shortPath(o)
- local parts, cur = {}, o
- for _ = 1, 4 do
-  if not cur or cur == game then break end
-  table.insert(parts, 1, cur.Name)
-  cur = cur.Parent
- end
- return table.concat(parts, ".")
-end
-local function enchantDiag()
- Log(("[DIAG] Hook terpasang: %s | klik ENCHANT tertangkap: %d | unit siap: %s"):format(
-  tostring(genv.FNTD_HookInstalled), state.enchantCaptures or 0, tostring(state.enchantArgs ~= nil)))
- if state.enchantArgs then
-  local d = {}
-  for i = 1, (state.enchantArgs.n or #state.enchantArgs) do d[i] = describeArg(state.enchantArgs[i]) end
-  Log("[DIAG] Argumen Enchant: " .. table.concat(d, ", "))
- end
- local r = getRemote("Remotes", "Misc", "Enchant")
- Log("[DIAG] Remote Enchant: " .. (r and r:GetFullName() or "TIDAK ADA"))
- local pg = LP:FindFirstChild("PlayerGui")
- if not pg then return end
- local found, names, n = {}, {}, 0
- for _, o in ipairs(pg:GetDescendants()) do
-  n = n + 1
-  if n % 500 == 0 then task.wait() end
-  if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isOurs(o) and #o.Text > 0 and #o.Text <= 40 and guiVisible(o) then
-   if o.Text:lower():find("enchant", 1, true) and #found < 10 then found[#found + 1] = shortPath(o) .. "='" .. o.Text .. "'" end
-   local m = matchEnchant(o.Text)
-   if m and #names < 10 then names[#names + 1] = shortPath(o) .. "='" .. o.Text .. "'->" .. m end
-  end
- end
- Log("[DIAG] Label berisi 'enchant': " .. (#found > 0 and table.concat(found, " | ") or "tidak ada"))
- Log("[DIAG] Label nama enchant: " .. (#names > 0 and table.concat(names, " | ") or "tidak ada"))
- local cur, btn = readEnchant()
- Log(("[DIAG] UI terdeteksi: %s | enchant terbaca: %s"):format(tostring(btn ~= nil), tostring(cur)))
-end
-task.spawn(function()
- while ALIVE do
-  pcall(enchantTick)
-  task.wait(cfg.autoEnchant and (ench.open and 0.05 or 0.5) or 2)
- end
-end)
-
 local C = {
  bg = Color3.fromRGB(22, 22, 28), panel = Color3.fromRGB(40, 40, 52), acc = Color3.fromRGB(88, 101, 242),
  red = Color3.fromRGB(200, 60, 60), green = Color3.fromRGB(46, 160, 90),
@@ -1869,7 +1657,7 @@ local function buildUI(keepOpen)
   for k, p in pairs(pages) do p.Visible = (k == n) end
   for k, b in pairs(tabBtns) do b.BackgroundColor3 = (k == n) and C.acc or C.panel end
  end
- for i, n in ipairs({ "Kontrol", "Makro", "Vote", "Misc", "Ench", "Log" }) do
+ for i, n in ipairs({ "Kontrol", "Makro", "Vote", "Misc", "Mkt", "Log" }) do
   local b = btn(main, n, UDim2.fromOffset(8 + (i - 1) * 49, 36), UDim2.fromOffset(47, 26), C.panel)
   b.TextSize = 11
   tabBtns[n] = b
@@ -2139,39 +1927,54 @@ local function buildUI(keepOpen)
  toggleUpdaters[#toggleUpdaters + 1] = updPres
  updPres()
 
- local pe = pages["Ench"]
- local enchInfo
- local ae = btn(pe, "", UDim2.fromOffset(0, 0), UDim2.fromOffset(200, 28), C.panel)
- local bDiag = btn(pe, "Diagnosa", UDim2.fromOffset(204, 0), UDim2.fromOffset(90, 28), C.acc)
- bDiag.TextSize = 12
- conns[#conns + 1] = bDiag.Activated:Connect(function() task.spawn(enchantDiag) end)
- local function updAE()
-  ae.Text = "Auto Enchant: " .. (cfg.autoEnchant and "ON" or "OFF")
-  ae.BackgroundColor3 = cfg.autoEnchant and C.green or C.panel
-  if enchInfo then enchInfo.Text = enchantStatusText() end
+
+ local pmk = pages["Mkt"]
+ local mInfo
+ local ma = btn(pmk, "", UDim2.fromOffset(0, 0), UDim2.fromOffset(294, 28), C.panel)
+ local function updMkt()
+  ma.Text = "Auto List Marketplace: " .. (cfg.autoMarket and "ON" or "OFF")
+  ma.BackgroundColor3 = cfg.autoMarket and C.green or C.panel
+  if mInfo then
+   mInfo.Text = ('Kirim: List("%s", "%s", %s, false, nil)\nStatus: %s'):format(
+    tostring(cfg.marketCat), tostring(cfg.marketItem), tostring(cfg.marketPrice), state.marketLast or "-")
+  end
  end
- conns[#conns + 1] = ae.Activated:Connect(function()
-  cfg.autoEnchant = not cfg.autoEnchant
-  ench.rolls, ench.same, ench.hinted = 0, 0, false
-  saveSettings(); updAE()
-  Log("Auto Enchant = " .. (cfg.autoEnchant and "ON" or "OFF"))
+ conns[#conns + 1] = ma.Activated:Connect(function()
+  cfg.autoMarket = not cfg.autoMarket
+  saveSettings(); updMkt()
+  Log("Auto List Marketplace = " .. (cfg.autoMarket and "ON" or "OFF"))
  end)
- toggleUpdaters[#toggleUpdaters + 1] = updAE
- enchInfo = label(pe, "", UDim2.fromOffset(2, 32), UDim2.fromOffset(290, 44), 11)
- enchInfo.TextColor3 = C.dim
- for i, name in ipairs(ENCH_VARIANTS) do
-  local col, row = (i - 1) % 2, math.floor((i - 1) / 2)
-  local tb = btn(pe, name, UDim2.fromOffset(col * 148, 80 + row * 29), UDim2.fromOffset(146, 26), C.panel)
-  tb.TextSize = 12
-  local function upd() tb.BackgroundColor3 = cfg.enchantTargets[name] and C.green or C.panel end
-  conns[#conns + 1] = tb.Activated:Connect(function()
-   cfg.enchantTargets[name] = (not cfg.enchantTargets[name]) or nil
-   saveSettings(); upd(); updAE()
+ local function field(y, title, key, numeric)
+  label(pmk, title, UDim2.fromOffset(2, y), UDim2.fromOffset(80, 28), 13)
+  local box = mk("TextBox", {
+   Size = UDim2.fromOffset(204, 28), Position = UDim2.fromOffset(90, y), BackgroundColor3 = C.panel,
+   TextColor3 = C.txt, Text = tostring(cfg[key]), Font = Enum.Font.GothamBold, TextSize = 13,
+   ClearTextOnFocus = false, BorderSizePixel = 0,
+  }, pmk)
+  corner(box, 8)
+  conns[#conns + 1] = box.FocusLost:Connect(function()
+   local v = (box.Text:gsub("^%s+", ""):gsub("%s+$", ""))
+   if numeric then
+    local n = tonumber(v)
+    if n and n >= 1 then cfg[key] = math.floor(n) end
+   elseif v ~= "" then
+    cfg[key] = v
+   end
+   box.Text = tostring(cfg[key])
+   saveSettings(); updMkt()
   end)
-  toggleUpdaters[#toggleUpdaters + 1] = upd
-  upd()
  end
- updAE()
+ field(36, "Kategori", "marketCat", false)
+ field(68, "Item", "marketItem", false)
+ field(100, "Harga", "marketPrice", true)
+ local mNow = btn(pmk, "List Sekarang (isi slot kosong)", UDim2.fromOffset(0, 136), UDim2.fromOffset(294, 30), C.acc)
+ conns[#conns + 1] = mNow.Activated:Connect(function()
+  task.spawn(function() marketList(CONFIG.MarketMaxPerCycle or 12) end)
+ end)
+ mInfo = label(pmk, "", UDim2.fromOffset(2, 172), UDim2.fromOffset(290, 60), 12)
+ mInfo.TextColor3 = C.dim
+ toggleUpdaters[#toggleUpdaters + 1] = updMkt
+ updMkt()
 
  local pl = pages["Log"]
  logScroll = mk("ScrollingFrame", {
@@ -2614,6 +2417,44 @@ task.spawn(function()
   task.wait(1)
  end
 end)
+local marketList
+do
+ local noted, logs = false, 0
+ marketList = function(maxCalls)
+  local ok, r = pcall(function()
+   return RS:WaitForChild("Remotes", 5):WaitForChild("Market", 5):WaitForChild("List", 5)
+  end)
+  if not ok or not r then
+   Log("[!] [MARKET] Remote Market.List tidak ditemukan", noted)
+   noted = true
+   state.marketLast = "remote tidak ditemukan"
+   return 0
+  end
+  local listed = 0
+  for _ = 1, maxCalls do
+   if not ALIVE then break end
+   local okI, res = pcall(function()
+    return r:InvokeServer(tostring(cfg.marketCat), tostring(cfg.marketItem), tonumber(cfg.marketPrice) or 1, CONFIG.MarketArg4, CONFIG.MarketArg5)
+   end)
+   logs = logs + 1
+   Log(("[MARKET] List %s/%s harga %s -> %s"):format(tostring(cfg.marketCat), tostring(cfg.marketItem), tostring(cfg.marketPrice), okI and tostring(res) or "error"), logs > 6)
+   if not okI or not res then break end
+   listed = listed + 1
+   task.wait(0.5)
+  end
+  state.marketLast = listed .. " terpasang pada putaran terakhir"
+  return listed
+ end
+ task.spawn(function()
+  while ALIVE do
+   for _ = 1, (CONFIG.MarketInterval or 5) do
+    if not ALIVE then return end
+    task.wait(1)
+   end
+   if cfg.autoMarket then pcall(marketList, CONFIG.MarketMaxPerCycle or 12) end
+  end
+ end)
+end
 local presentNoted, presentLogs = false, 0
 local function presentList()
  local list = {}
