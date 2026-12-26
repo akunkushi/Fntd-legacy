@@ -1,8 +1,8 @@
--- FNTD Legacy v1.19.20 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
+-- FNTD Legacy v1.19.21 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
 local g = (getgenv and getgenv()) or _G
 g.FNTD_P1 = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.20"
+local VERSION = "1.19.21"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -920,11 +920,8 @@ local function execPlace(st, ctx)
    if sched[ci] and os.clock() - t0 > sched[ci] then
     ci = ci + 1
     if moneyNotice() then
-     ctx.moneyHits = (ctx.moneyHits or 0) + 1
-     if ctx.moneyHits <= 12 then
-      ctx.noMoney = true
-      return true
-     end
+     ctx.noMoney = true
+     return true
     end
    end
    return false
@@ -997,11 +994,8 @@ local function execUpgrade(st, ctx)
   if sched[ci] and os.clock() - t0 > sched[ci] then
    ci = ci + 1
    if moneyNotice() then
-    ctx.moneyHits = (ctx.moneyHits or 0) + 1
-    if ctx.moneyHits <= 12 then
-     ctx.noMoney = true
-     return true
-    end
+    ctx.noMoney = true
+    return true
    end
   end
   return false
@@ -1120,13 +1114,14 @@ local function runMacro(macro, myMatch)
    end
    if ctx.noMoney then
     ctx.noMoney = false
+    ctx.sawNoMoney = true
     attempts = attempts - 1
     local need = math.max((ctx.needCash or state.cash) * 1.2 + 10, st.cost or 0)
     Log(("[WAIT] Step %d/%d %s: game bilang uang kurang, menunggu cash >= $%s"):format(i, total, label, fmtNum(need)))
     while not aborted() and state.cash < need do task.wait(0.1) end
    else
     ctx.firstFail = ctx.firstFail or { t = os.clock(), cash = state.cash }
-    if (st.t == "upgrade" or st.t == "sell") and attempts >= (CONFIG.UpgradeSkipAttempts or 4)
+    if not ctx.sawNoMoney and (st.t == "upgrade" or st.t == "sell") and attempts >= (CONFIG.UpgradeSkipAttempts or 4)
      and state.cash >= (st.cost or 0) * 1.25
      and os.clock() - ctx.firstFail.t >= (CONFIG.UpgradeSkipSeconds or 30)
      and (st.t == "sell" or state.cash >= ctx.firstFail.cash * 1.5) then
@@ -1364,7 +1359,7 @@ local function sellAllTowers(reason)
  if uiRefresh then uiRefresh() end
 end
 ]==]
--- FNTD Legacy v1.19.20 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
+-- FNTD Legacy v1.19.21 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
 local g = (getgenv and getgenv()) or _G
 if type(g.FNTD_P1) ~= "string" then warn("[FNTD Legacy] Jalankan BAGIAN 1 dulu, baru BAGIAN 2") return end
 local SRC = g.FNTD_P1 .. [==[
