@@ -1,8 +1,8 @@
--- FNTD Legacy v1.19.21 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
+-- FNTD Legacy v1.19.22 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
 local g = (getgenv and getgenv()) or _G
 g.FNTD_P1 = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.21"
+local VERSION = "1.19.22"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -1356,8 +1356,8 @@ local function sellAllTowers(reason)
  state.selling = false
  if uiRefresh then uiRefresh() end
 end
-]==]
--- FNTD Legacy v1.19.21 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
+]==]end
+-- FNTD Legacy v1.19.22 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
 local g = (getgenv and getgenv()) or _G
 if type(g.FNTD_P1) ~= "string" then warn("[FNTD Legacy] Jalankan BAGIAN 1 dulu, baru BAGIAN 2") return end
 local SRC = g.FNTD_P1 .. [==[
@@ -1501,7 +1501,7 @@ local function scanGui()
    local t = o.Text:lower()
    if not endText then
     for _, k in ipairs(CONFIG.EndKeywords) do
-     if t:find(k, 1, true) and guiVisible(o) then endText = o.Text break end
+     if not t:find("boss defeated", 1, true) and t:find(k, 1, true) and guiVisible(o) then endText = o.Text break end
     end
    end
    if not vote then
