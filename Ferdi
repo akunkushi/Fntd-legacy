@@ -1,8 +1,8 @@
--- FNTD Legacy v1.19.21 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
+-- FNTD Legacy v1.19.22 - BAGIAN 1 dari 2 (tempel & jalankan bagian 1 dulu, lalu bagian 2)
 local g = (getgenv and getgenv()) or _G
 g.FNTD_P1 = [==[
 -- FNTD Legacy (Delta). Data: folder FNTD_Legacy
-local VERSION = "1.19.21"
+local VERSION = "1.19.22"
 local CONFIG = {
     Folder = "FNTD_Legacy",
     CashGetter = nil,        -- contoh: function() return game.Players.LocalPlayer.leaderstats.Money.Value end
@@ -23,8 +23,10 @@ local CONFIG = {
     WaitMapReady = true,     -- true = makro menunggu sinyal MapReady (map selesai dimuat) sebelum mulai
     MapReadyTimeout = 45,    -- batas tunggu MapReady (detik)
     SniffInvoke = true,      -- true = catat juga panggilan RemoteFunction (InvokeServer) untuk diagnosa; matikan jika game bermasalah
-    MoveCharacter = true,    -- false = matikan total fitur jalan ke tower (mengabaikan tombol di tab Kontrol)
-    WalkTimeout = 25,        -- batas waktu (detik) berjalan ke lokasi per step
+    MoveCharacter = true,    -- false = matikan total gerak karakter (Jalan Kesana Kemari)
+    WanderInterval = 15,     -- jeda (detik) antar gerak bolak-balik
+    WanderHold = 0.8,        -- lama (detik) analog ditahan per arah
+    WanderTapEvery = 5,      -- tap analog seperti auto clicker (detik), harus lebih kecil dari WanderInterval
     AnchorName = nil,        -- contoh: "Map" (nama objek di workspace sebagai patokan posisi peta; nil = auto)
     SellSuccessByCash = true,  -- true = Sell juga dianggap sukses jika cash naik (refund). Matikan jika sering salah catat
     EndKeywords = { "play again", "victory", "defeat", "game over", "you win", "you lose", "you lost", "mission complete", "mission failed" },
@@ -61,7 +63,7 @@ local state = {
 }
 local cfg = {
  autoSpeed = false, autoPlayAgain = false, autoRejoin = false, selected = nil,
- walkToTower = true, antiAfk = true, autoExec = true, autoClaim = true, autoClaimQuest = true, autoMarket = false, marketCat = "Present", marketItem = "Christmas", marketPrice = 10, autoPresent = false, presentVariant = "ExclusivePack1", presentAmount = 8, presentCustom = "", autoSell = false, autoSellWave = 151,
+ wander = true, antiAfk = true, autoExec = true, autoClaim = true, autoClaimQuest = true, autoMarket = false, marketCat = "Present", marketItem = "Christmas", marketPrice = 10, autoPresent = false, presentVariant = "ExclusivePack1", presentAmount = 8, presentCustom = "", autoSell = false, autoSellWave = 151,
  autoVote = false, voteMap = "1", voteNight = 1, voteDiff = 1,
  voteMode = "normal", endlessPick = 2, xmasMap = 1, xmasA = 1, xmasB = 1,
 }
@@ -373,56 +375,6 @@ local function anchorDelta(st)
  if d.Magnitude < 1 then return ZERO end
  Log(("[ANCHOR] Peta bergeser (%.1f, %.1f, %.1f) dari rekaman, posisi disesuaikan"):format(d.X, d.Y, d.Z))
  return d
-end
-local function hdist(a, b)
- local d = a - b
- return math.sqrt(d.X * d.X + d.Z * d.Z)
-end
-local function followPath(hum, hrp, target, deadline)
- local PathfindingService = game:GetService("PathfindingService")
- local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
- local ok = pcall(function() path:ComputeAsync(hrp.Position, target) end)
- if not ok or path.Status ~= Enum.PathStatus.Success then return false end
- for _, wp in ipairs(path:GetWaypoints()) do
-  if os.clock() > deadline or not ALIVE or not state.playing then return false end
-  if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
-  hum:MoveTo(wp.Position)
-  local t1 = os.clock()
-  while os.clock() - t1 < 2 and hdist(hrp.Position, wp.Position) > 3 do task.wait(0.1) end
- end
- return true
-end
-local function walkTo(target, stopDist, timeout)
- local ch = LP.Character
- local hum = ch and ch:FindFirstChildOfClass("Humanoid")
- local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
- if not (hum and hrp) or hum.Health <= 0 then return false end
- local myMatch = state.matchId
- local t0 = os.clock()
- local usedPath = false
- local lastPos, lastMoved = hrp.Position, os.clock()
- hum:MoveTo(target)
- while os.clock() - t0 < timeout do
-  if not ALIVE or not state.playing or state.matchId ~= myMatch or hum.Health <= 0 then return false end
-  if hdist(hrp.Position, target) <= stopDist then
-   hum:MoveTo(hrp.Position)
-   return true
-  end
-  if (hrp.Position - lastPos).Magnitude > 1 then
-   lastPos, lastMoved = hrp.Position, os.clock()
-  elseif os.clock() - lastMoved > 1.5 then
-   if not usedPath then
-    usedPath = true
-    followPath(hum, hrp, target, t0 + timeout)
-   else
-    hum.Jump = true
-   end
-   lastPos, lastMoved = hrp.Position, os.clock()
-  end
-  hum:MoveTo(target)
-  task.wait(0.1)
- end
- return hdist(hrp.Position, target) <= stopDist + 2
 end
 local S
 local function newSession() S = { towers = {}, instToId = {} } end
@@ -1034,34 +986,6 @@ local function execTarget(st, ctx)
  task.wait(0.2)
  return true
 end
-local function approach(st, ctx)
- ctx.delta = ctx.delta or anchorDelta(st)
- local target, stop
- if st.t == "place" and st.cf then
-  target = (ctx.cf and ctx.cf.Position) or (CFrame.new(unpack(st.cf)).Position + ctx.delta)
-  stop = 2.5
- else
-  local inst = resolveTower(st.id, st.nilArg)
-  local pv = inst and getPivot(inst)
-  if pv then target, stop = pv, 4 end
- end
- if not target and st.char then
-  target, stop = Vector3.new(st.char[1], st.char[2], st.char[3]) + ctx.delta, 4
- end
- if not target then return end
- local cp = charPos()
- if cp and hdist(cp, target) > stop + 1.5 then
-  Log(("[WALK] Karakter berjalan ke (%.1f, %.1f, %.1f), jarak %.0f stud"):format(target.X, target.Y, target.Z, hdist(cp, target)))
-  local okW = walkTo(target, stop, CONFIG.WalkTimeout or 25)
-  local cp2 = charPos()
-  if okW then
-   Log(("[WALK] Sampai (jarak ke target %.1f stud)"):format(cp2 and hdist(cp2, target) or -1))
-  else
-   Log("[!] [WALK] Belum sampai (timeout/terhalang), step tetap dicoba")
-  end
-  task.wait(0.2)
- end
-end
 local EXEC = { place = execPlace, upgrade = execUpgrade, sell = execSell, target = execTarget }
 local function runMacro(macro, myMatch)
  newSession()
@@ -1102,7 +1026,6 @@ local function runMacro(macro, myMatch)
   local ctx, attempts = {}, 0
   while not aborted() do
    attempts = attempts + 1
-   if cfg.walkToTower and CONFIG.MoveCharacter ~= false then pcall(approach, st, ctx) end
    local okRun, res = pcall(EXEC[st.t], st, ctx)
    if okRun and res then
     Log(("[OK] [%d/%d] %s%s"):format(i, total, label, (st.cost and st.cost > 0) and (" ($" .. fmtNum(st.cost) .. ")") or ""))
@@ -1357,7 +1280,7 @@ local function sellAllTowers(reason)
  if uiRefresh then uiRefresh() end
 end
 ]==]
--- FNTD Legacy v1.19.21 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
+-- FNTD Legacy v1.19.22 - BAGIAN 2 dari 2 (jalankan setelah bagian 1)
 local g = (getgenv and getgenv()) or _G
 if type(g.FNTD_P1) ~= "string" then warn("[FNTD Legacy] Jalankan BAGIAN 1 dulu, baru BAGIAN 2") return end
 local SRC = g.FNTD_P1 .. [==[
@@ -1685,7 +1608,7 @@ local function buildUI(keepOpen)
  toggle(84, "Auto Vote Speed (wave 1)", "autoSpeed")
  toggle(111, "Auto Play Again", "autoPlayAgain")
  toggle(138, "Auto Play saat Rejoin", "autoRejoin")
- toggle(165, "Jalan ke Tower dulu", "walkToTower")
+ toggle(165, "Jalan Kesana Kemari", "wander")
  toggle(192, "Anti AFK", "antiAfk")
  toggle(219, "Auto Execute", "autoExec")
  toggle(246, "Claim Playtime", "autoClaim", 0, 145)
@@ -2342,6 +2265,102 @@ do
   Log("[!] VirtualUser tidak tersedia, Anti AFK tidak berfungsi")
  end
 end
+task.spawn(function()
+ local INTERVAL = CONFIG.WanderInterval or 15
+ local HOLD = CONFIG.WanderHold or 0.8
+ local TAP_EVERY = CONFIG.WanderTapEvery or 5
+ local RADIUS, TOUCH_ID = 60, 77
+ local noted
+ local function allowed()
+  return cfg.wander and CONFIG.MoveCharacter ~= false and not state.recording and not UIS:GetFocusedTextBox()
+ end
+ local function stickPoint()
+  local pg = LP:FindFirstChild("PlayerGui")
+  local tg = pg and pg:FindFirstChild("TouchGui")
+  local tc = tg and tg.Enabled and tg:FindFirstChild("TouchControlFrame")
+  if not tc then return nil end
+  local f, scale = tc:FindFirstChild("ThumbstickFrame"), Vector2.new(0.5, 0.5)
+  if not (f and f.Visible) then
+   f, scale = tc:FindFirstChild("DynamicThumbstickFrame"), Vector2.new(0.3, 0.7)
+  end
+  if not (f and f.Visible) then return nil end
+  local p = f.AbsolutePosition + f.AbsoluteSize * scale
+  -- jangan sentuh kalau titiknya tertutup jendela skrip
+  if main and main.Visible then
+   local lo, hi = main.AbsolutePosition, main.AbsolutePosition + main.AbsoluteSize
+   if p.X >= lo.X and p.X <= hi.X and p.Y >= lo.Y and p.Y <= hi.Y then return nil end
+  end
+  return p + game:GetService("GuiService"):GetGuiInset()
+ end
+ local function touch(phase, p)
+  game:GetService("VirtualInputManager"):SendTouchEvent(TOUCH_ID, phase, p.X, p.Y)
+ end
+ local function tap(p)
+  pcall(function()
+   touch(0, p)
+   task.wait(0.05)
+   touch(2, p)
+  end)
+ end
+ local function drag(p, dir)
+  local moved = 0
+  pcall(function()
+   local ch = LP.Character
+   local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+   local start = hrp and hrp.Position
+   touch(0, p)
+   pcall(function()
+    for i = 1, 5 do
+     task.wait(0.03)
+     touch(1, p + dir * (RADIUS * i / 5))
+    end
+    task.wait(HOLD)
+   end)
+   touch(2, p + dir * RADIUS) -- selalu dilepas
+   if start then moved = (hrp.Position - start).Magnitude end
+  end)
+  return moved > 1
+ end
+ local function walk(offset)
+  local ch = LP.Character
+  local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+  local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+  if not (hrp and hum) then return end
+  hum:MoveTo(hrp.Position + offset)
+  task.wait(HOLD)
+ end
+ while ALIVE do
+  for i = 1, INTERVAL do
+   if not ALIVE then return end
+   task.wait(1)
+   if i % TAP_EVERY == 0 and i < INTERVAL and allowed() then
+    local p = stickPoint()
+    if p then tap(p) end
+   end
+  end
+  if allowed() then
+   pcall(function()
+    local angle = math.random() * math.pi * 2
+    local dir = Vector2.new(math.cos(angle), math.sin(angle))
+    local p = stickPoint()
+    local ok = p ~= nil and drag(p, dir)
+    if ok then
+     task.wait(0.2)
+     drag(p, -dir) -- balik ke arah semula
+    else
+     local off = Vector3.new(dir.X, 0, dir.Y) * 6
+     walk(off)
+     walk(-off)
+    end
+    local method = ok and "analog" or "MoveTo (analog tidak bisa dipakai)"
+    if method ~= noted then
+     noted = method
+     Log("[WANDER] Gerak bolak-balik lewat " .. method)
+    end
+   end)
+  end
+ end
+end)
 genv.FNTD_Version = VERSION
 Log("=== SESSION START (script dijalankan) v" .. VERSION .. " ===", true)
 Log("FNTD Legacy v" .. VERSION .. " siap. UI diminimize otomatis - tap ikon 'FN' untuk membuka.")
@@ -2598,147 +2617,4 @@ g.FNTD_P1 = nil
 g.FNTD_SRC = SRC
 local f, err = loadstring(SRC)
 if not f then warn("[FNTD Legacy] gagal memuat skrip: " .. tostring(err)) return end
-f()
--- FNTD Legacy - BAGIAN 3: ganti "Jalan ke Tower" jadi "Jalan Kesana Kemari" (analog)
--- Jalankan setelah Bagian 1 dan Bagian 2.
-local g = (getgenv and getgenv()) or _G
-local FILE = "FNTD_Legacy/FNTD_Legacy.lua"
-
-local src = g.FNTD_SRC
-if type(src) ~= "string" and readfile and isfile and isfile(FILE) then src = readfile(FILE) end
-if type(src) ~= "string" then warn("[FNTD Legacy] Jalankan Bagian 1 dan 2 dulu") return end
-
-local WANDER = [==[
--- FNTD_WANDER
-task.spawn(function()
- local INTERVAL = 15   -- jeda antar gerakan (detik)
- local HOLD = 0.8      -- lama analog ditahan per arah (detik)
- local RADIUS = 60     -- jarak geser analog (pixel)
- local TOUCH_ID = 77
- local TAP_EVERY = 5   -- tap analog seperti auto clicker (detik), samakan dengan jeda auto clicker Anda
- local noted
-
- local function root()
-  local ch = LP.Character
-  return ch and ch:FindFirstChild("HumanoidRootPart"), ch and ch:FindFirstChildOfClass("Humanoid")
- end
-
- local function stickPoint()
-  local pg = LP:FindFirstChild("PlayerGui")
-  local tg = pg and pg:FindFirstChild("TouchGui")
-  local tc = tg and tg.Enabled and tg:FindFirstChild("TouchControlFrame")
-  if not tc then return nil end
-  local f, scale = tc:FindFirstChild("ThumbstickFrame"), Vector2.new(0.5, 0.5)
-  if not (f and f.Visible) then
-   f, scale = tc:FindFirstChild("DynamicThumbstickFrame"), Vector2.new(0.3, 0.7)
-  end
-  if not (f and f.Visible) then return nil end
-  local p = f.AbsolutePosition + f.AbsoluteSize * scale
-  -- jangan sentuh kalau titiknya tertutup jendela skrip
-  if main and main.Visible then
-   local a, b = main.AbsolutePosition, main.AbsolutePosition + main.AbsoluteSize
-   if p.X >= a.X and p.X <= b.X and p.Y >= a.Y and p.Y <= b.Y then return nil end
-  end
-  return p + game:GetService("GuiService"):GetGuiInset()
- end
-
- local function drag(p, dir)
-  local moved = 0
-  pcall(function()
-   local vim = game:GetService("VirtualInputManager")
-   local hrp = root()
-   local start = hrp and hrp.Position
-   vim:SendTouchEvent(TOUCH_ID, 0, p.X, p.Y)
-   pcall(function()
-    for i = 1, 5 do
-     task.wait(0.03)
-     local q = p + dir * (RADIUS * i / 5)
-     vim:SendTouchEvent(TOUCH_ID, 1, q.X, q.Y)
-    end
-    task.wait(HOLD)
-   end)
-   local q = p + dir * RADIUS
-   vim:SendTouchEvent(TOUCH_ID, 2, q.X, q.Y) -- selalu dilepas
-   if start and hrp then moved = (hrp.Position - start).Magnitude end
-  end)
-  return moved > 1
- end
-
- local function walk(offset)
-  local hrp, hum = root()
-  if not (hrp and hum) then return end
-  hum:MoveTo(hrp.Position + offset)
-  task.wait(HOLD)
- end
-
- local function tap(p)
-  pcall(function()
-   local vim = game:GetService("VirtualInputManager")
-   vim:SendTouchEvent(TOUCH_ID, 0, p.X, p.Y)
-   task.wait(0.05)
-   vim:SendTouchEvent(TOUCH_ID, 2, p.X, p.Y)
-  end)
- end
-
- while ALIVE do
-  for i = 1, INTERVAL do
-   if not ALIVE then return end
-   task.wait(1)
-   if i % TAP_EVERY == 0 and i < INTERVAL and cfg.wander and not state.recording and not UIS:GetFocusedTextBox() then
-    local p = stickPoint()
-    if p then tap(p) end
-   end
-  end
-  if cfg.wander and CONFIG.MoveCharacter ~= false and not state.recording and not UIS:GetFocusedTextBox() then
-   pcall(function()
-    local angle = math.random() * math.pi * 2
-    local dir = Vector2.new(math.cos(angle), math.sin(angle))
-    local p = stickPoint()
-    local ok = p ~= nil and drag(p, dir)
-    if ok then
-     task.wait(0.2)
-     drag(p, -dir) -- balik ke arah semula
-    else
-     local off = Vector3.new(dir.X, 0, dir.Y) * 6
-     walk(off)
-     walk(-off)
-    end
-    local method = ok and "analog" or "MoveTo (analog tidak bisa dipakai)"
-    if method ~= noted then
-     noted = method
-     Log("[WANDER] Gerak bolak-balik lewat " .. method)
-    end
-   end)
-  end
- end
-end)
-]==]
-
-local function replace(s, old, new)
- local i, j = s:find(old, 1, true)
- if not i then return nil, old end
- return s:sub(1, i - 1) .. new .. s:sub(j + 1)
-end
-
-if not src:find("-- FNTD_WANDER", 1, true) then
- local edits = {
-  { "if cfg.walkToTower and CONFIG.MoveCharacter ~= false then pcall(approach, st, ctx) end", "" },
-  { 'toggle(165, "Jalan ke Tower dulu", "walkToTower")', 'toggle(165, "Jalan Kesana Kemari", "wander")' },
-  { "walkToTower = true,", "wander = true," },
-  { "genv.FNTD_Version = VERSION", WANDER .. "genv.FNTD_Version = VERSION" },
- }
- for _, e in ipairs(edits) do
-  local out, missing = replace(src, e[1], e[2])
-  if not out then warn("[FNTD Legacy] Patch gagal, teks tidak ditemukan: " .. missing) return end
-  src = out
- end
-end
-
-local f, err = loadstring(src)
-if not f then warn("[FNTD Legacy] Patch error: " .. tostring(err)) return end
-g.FNTD_SRC = src
-if writefile and isfolder and makefolder then
- if not isfolder("FNTD_Legacy") then makefolder("FNTD_Legacy") end
- writefile(FILE, src) -- supaya Auto Execute memakai versi baru
-end
 f()
