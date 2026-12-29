@@ -2599,3 +2599,146 @@ g.FNTD_SRC = SRC
 local f, err = loadstring(SRC)
 if not f then warn("[FNTD Legacy] gagal memuat skrip: " .. tostring(err)) return end
 f()
+-- FNTD Legacy - BAGIAN 3: ganti "Jalan ke Tower" jadi "Jalan Kesana Kemari" (analog)
+-- Jalankan setelah Bagian 1 dan Bagian 2.
+local g = (getgenv and getgenv()) or _G
+local FILE = "FNTD_Legacy/FNTD_Legacy.lua"
+
+local src = g.FNTD_SRC
+if type(src) ~= "string" and readfile and isfile and isfile(FILE) then src = readfile(FILE) end
+if type(src) ~= "string" then warn("[FNTD Legacy] Jalankan Bagian 1 dan 2 dulu") return end
+
+local WANDER = [==[
+-- FNTD_WANDER
+task.spawn(function()
+ local INTERVAL = 15   -- jeda antar gerakan (detik)
+ local HOLD = 0.8      -- lama analog ditahan per arah (detik)
+ local RADIUS = 60     -- jarak geser analog (pixel)
+ local TOUCH_ID = 77
+ local TAP_EVERY = 5   -- tap analog seperti auto clicker (detik), samakan dengan jeda auto clicker Anda
+ local noted
+
+ local function root()
+  local ch = LP.Character
+  return ch and ch:FindFirstChild("HumanoidRootPart"), ch and ch:FindFirstChildOfClass("Humanoid")
+ end
+
+ local function stickPoint()
+  local pg = LP:FindFirstChild("PlayerGui")
+  local tg = pg and pg:FindFirstChild("TouchGui")
+  local tc = tg and tg.Enabled and tg:FindFirstChild("TouchControlFrame")
+  if not tc then return nil end
+  local f, scale = tc:FindFirstChild("ThumbstickFrame"), Vector2.new(0.5, 0.5)
+  if not (f and f.Visible) then
+   f, scale = tc:FindFirstChild("DynamicThumbstickFrame"), Vector2.new(0.3, 0.7)
+  end
+  if not (f and f.Visible) then return nil end
+  local p = f.AbsolutePosition + f.AbsoluteSize * scale
+  -- jangan sentuh kalau titiknya tertutup jendela skrip
+  if main and main.Visible then
+   local a, b = main.AbsolutePosition, main.AbsolutePosition + main.AbsoluteSize
+   if p.X >= a.X and p.X <= b.X and p.Y >= a.Y and p.Y <= b.Y then return nil end
+  end
+  return p + game:GetService("GuiService"):GetGuiInset()
+ end
+
+ local function drag(p, dir)
+  local moved = 0
+  pcall(function()
+   local vim = game:GetService("VirtualInputManager")
+   local hrp = root()
+   local start = hrp and hrp.Position
+   vim:SendTouchEvent(TOUCH_ID, 0, p.X, p.Y)
+   pcall(function()
+    for i = 1, 5 do
+     task.wait(0.03)
+     local q = p + dir * (RADIUS * i / 5)
+     vim:SendTouchEvent(TOUCH_ID, 1, q.X, q.Y)
+    end
+    task.wait(HOLD)
+   end)
+   local q = p + dir * RADIUS
+   vim:SendTouchEvent(TOUCH_ID, 2, q.X, q.Y) -- selalu dilepas
+   if start and hrp then moved = (hrp.Position - start).Magnitude end
+  end)
+  return moved > 1
+ end
+
+ local function walk(offset)
+  local hrp, hum = root()
+  if not (hrp and hum) then return end
+  hum:MoveTo(hrp.Position + offset)
+  task.wait(HOLD)
+ end
+
+ local function tap(p)
+  pcall(function()
+   local vim = game:GetService("VirtualInputManager")
+   vim:SendTouchEvent(TOUCH_ID, 0, p.X, p.Y)
+   task.wait(0.05)
+   vim:SendTouchEvent(TOUCH_ID, 2, p.X, p.Y)
+  end)
+ end
+
+ while ALIVE do
+  for i = 1, INTERVAL do
+   if not ALIVE then return end
+   task.wait(1)
+   if i % TAP_EVERY == 0 and i < INTERVAL and cfg.wander and not state.recording and not UIS:GetFocusedTextBox() then
+    local p = stickPoint()
+    if p then tap(p) end
+   end
+  end
+  if cfg.wander and CONFIG.MoveCharacter ~= false and not state.recording and not UIS:GetFocusedTextBox() then
+   pcall(function()
+    local angle = math.random() * math.pi * 2
+    local dir = Vector2.new(math.cos(angle), math.sin(angle))
+    local p = stickPoint()
+    local ok = p ~= nil and drag(p, dir)
+    if ok then
+     task.wait(0.2)
+     drag(p, -dir) -- balik ke arah semula
+    else
+     local off = Vector3.new(dir.X, 0, dir.Y) * 6
+     walk(off)
+     walk(-off)
+    end
+    local method = ok and "analog" or "MoveTo (analog tidak bisa dipakai)"
+    if method ~= noted then
+     noted = method
+     Log("[WANDER] Gerak bolak-balik lewat " .. method)
+    end
+   end)
+  end
+ end
+end)
+]==]
+
+local function replace(s, old, new)
+ local i, j = s:find(old, 1, true)
+ if not i then return nil, old end
+ return s:sub(1, i - 1) .. new .. s:sub(j + 1)
+end
+
+if not src:find("-- FNTD_WANDER", 1, true) then
+ local edits = {
+  { "if cfg.walkToTower and CONFIG.MoveCharacter ~= false then pcall(approach, st, ctx) end", "" },
+  { 'toggle(165, "Jalan ke Tower dulu", "walkToTower")', 'toggle(165, "Jalan Kesana Kemari", "wander")' },
+  { "walkToTower = true,", "wander = true," },
+  { "genv.FNTD_Version = VERSION", WANDER .. "genv.FNTD_Version = VERSION" },
+ }
+ for _, e in ipairs(edits) do
+  local out, missing = replace(src, e[1], e[2])
+  if not out then warn("[FNTD Legacy] Patch gagal, teks tidak ditemukan: " .. missing) return end
+  src = out
+ end
+end
+
+local f, err = loadstring(src)
+if not f then warn("[FNTD Legacy] Patch error: " .. tostring(err)) return end
+g.FNTD_SRC = src
+if writefile and isfolder and makefolder then
+ if not isfolder("FNTD_Legacy") then makefolder("FNTD_Legacy") end
+ writefile(FILE, src) -- supaya Auto Execute memakai versi baru
+end
+f()
